@@ -10,7 +10,7 @@ import (
 )
 
 // TestRunContextCancelledFailsBeforeDDL（#177 回归）：ctx 已取消时
-// RunContext 必须显式报错且**零 DDL 执行**——此前全链路无 ctx（Run 用
+// RunContext 必须显式报错且**零 DDL 执行**——此前全链路无 ctx（入口恒传
 // context.Background()、语句 d.Exec 不带 WithContext），部署脚本一旦卡住
 // 只能杀进程；现 ctx 贯穿 d.WithContext(ctx).Exec，取消即中断。
 func TestRunContextCancelledFailsBeforeDDL(t *testing.T) {
@@ -40,7 +40,7 @@ func TestRunContextCancelledFailsBeforeDDL(t *testing.T) {
 	}
 }
 
-// TestRunContextExecutesScripts 正向面：ctx 存活时行为与 Run 一致。
+// TestRunContextExecutesScripts 正向面：ctx 存活时脚本正常执行。
 func TestRunContextExecutesScripts(t *testing.T) {
 	db := openMigrateTestDB(t)
 	opts := Options{
@@ -62,30 +62,9 @@ func TestRunContextExecutesScripts(t *testing.T) {
 	}
 }
 
-// TestRunIsRunContextWithBackground（#177 兼容口径）：旧 Run 入口 =
-// RunContext(Background) 薄包装，行为等价（既有 Run 用例继续覆盖兼容面，
-// 本用例钉住两者同链路）。
-func TestRunIsRunContextWithBackground(t *testing.T) {
-	db := openMigrateTestDB(t)
-	opts := Options{
-		Target:  "mysql",
-		Install: []string{"missing.sql"},
-		FS:      testFS(),
-		Root:    "ddl",
-	}
-	// 同一缺脚本场景：Run 与 RunContext 必须同样显式报错
-	if err := Run(db, opts); err == nil {
-		t.Fatal("Run() with missing script must fail")
-	}
-	db2 := openMigrateTestDB(t)
-	if err := RunContext(context.Background(), db2, opts); err == nil {
-		t.Fatal("RunContext(Background) with missing script must fail")
-	}
-}
-
 // TestRunContextLockKeyUnsupportedDialect LockKey 路径同样走 ctx 链路：
 // sqlite 不支持咨询锁 → 显式 ErrAdvisoryLockUnsupported（fail-closed，
-// 与 Run 的既定方言策略一致）。
+// 与既定方言策略一致）。
 func TestRunContextLockKeyUnsupportedDialect(t *testing.T) {
 	db := openMigrateTestDB(t)
 	opts := Options{
