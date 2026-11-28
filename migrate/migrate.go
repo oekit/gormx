@@ -45,7 +45,7 @@ type Options struct {
 	FS fs.FS
 	// Root 脚本根目录（FS 内的相对路径，如 "ddl"）。
 	Root string
-	// LockKey 非空时，Run 把全量执行包进 gormx.RunWithAdvisoryLock 的
+	// LockKey 非空时，RunContext 把全量执行包进 gormx.RunWithAdvisoryLock 的
 	// 会话级咨询锁内（#98：多副本同时首启的 DDL 串行化组合口）。
 	//
 	//   - 空 = 不加锁（缺省行为不变；单副本/开发环境）；
@@ -55,9 +55,8 @@ type Options struct {
 	//     被拆成并行）；
 	//   - 内部经 FNV-1a 64 折成 int64 会话键（PG/MySQL 咨询锁键域），
 	//     同一字符串必得同一 int64；不同字符串碰撞概率 2^-64 量级；
-	//   - 拿锁阻塞直到获得或 ctx 取消（#177：RunContext 传入的 ctx 可中断
-	//     无限阻塞的拿锁；旧 Run 入口用 Background，行为不变），拿锁失败/
-	//     执行失败都返回错误 = fail-closed：交给部署的重启策略重试，
+	//   - 拿锁阻塞直到获得或 ctx 取消（#177：ctx 可中断无限阻塞的拿锁），
+	//     拿锁失败/执行失败都返回错误 = fail-closed：交给部署的重启策略重试，
 	//     比静默无锁执行安全（多副本并发 DDL 正是要防的事故形态）；
 	//   - 方言不支持会话级咨询锁（sqlite 等）显式返回
 	//     gormx.ErrAdvisoryLockUnsupported——与 RunWithAdvisoryLock 的
@@ -65,7 +64,7 @@ type Options struct {
 	LockKey string
 }
 
-// Run 依次执行 install 与 upgrade 全量脚本。
+// RunContext 依次执行 install 与 upgrade 全量脚本，并让 ctx 贯穿全链路（#177）。
 //
 // 全量执行（而非记账只跑增量）是刻意的：脚本本身被设计成幂等
 // （CREATE TABLE IF NOT EXISTS / INSERT IGNORE 等），重复执行靠幂等 + 异常兜底保证安全。
@@ -73,13 +72,7 @@ type Options struct {
 // Options.LockKey 非空时，全量执行在会话级咨询锁内串行化（多副本首启
 // DDL 互斥，见 Options.LockKey 文档）。
 //
-// ⚠️ 无 ctx 兼容入口（#177）：等价于 RunContext(context.Background(), d, opts)
-// ——DDL 不可取消、advisory lock 拿锁可无限阻塞。新代码请用 RunContext。
-func Run(d *gorm.DB, opts Options) error {
-	return RunContext(context.Background(), d, opts)
-}
-
-// RunContext 与 Run 相同，但 ctx 贯穿全链路（#177）：
+// ctx 的作用：
 //
 //   - 每条语句经 d.WithContext(ctx).Exec 执行——ctx 取消/超时即中断，
 //     DDL 不再「一旦卡住只能杀进程」；

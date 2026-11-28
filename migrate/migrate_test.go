@@ -118,8 +118,8 @@ func TestRunExecutesInstallAndUpgrade(t *testing.T) {
 		FS:      testFS(),
 		Root:    "ddl",
 	}
-	if err := Run(db, opts); err != nil {
-		t.Fatalf("Run() error = %v", err)
+	if err := RunContext(context.Background(), db, opts); err != nil {
+		t.Fatalf("RunContext() error = %v", err)
 	}
 	// 全部列都要在：升级语义 = 「幂等跳过不误删、数据完整」
 	for _, col := range []string{"id", "c1"} {
@@ -146,8 +146,8 @@ func TestRunSelectsTargetDir(t *testing.T) {
 		FS:      testFS(),
 		Root:    "ddl",
 	}
-	if err := Run(db, opts); err != nil {
-		t.Fatalf("Run() error = %v", err)
+	if err := RunContext(context.Background(), db, opts); err != nil {
+		t.Fatalf("RunContext() error = %v", err)
 	}
 }
 
@@ -165,8 +165,8 @@ func TestRunRootVariants(t *testing.T) {
 			FS:      flatFS,
 			Root:    root,
 		}
-		if err := Run(db, opts); err != nil {
-			t.Fatalf("Run(Root=%q) error = %v", root, err)
+		if err := RunContext(context.Background(), db, opts); err != nil {
+			t.Fatalf("RunContext(Root=%q) error = %v", root, err)
 		}
 	}
 }
@@ -180,8 +180,8 @@ func TestRunMissingScriptFails(t *testing.T) {
 		FS:      testFS(),
 		Root:    "ddl",
 	}
-	if err := Run(db, opts); err == nil {
-		t.Fatal("Run() with missing script must fail")
+	if err := RunContext(context.Background(), db, opts); err == nil {
+		t.Fatal("RunContext() with missing script must fail")
 	}
 }
 
@@ -196,9 +196,9 @@ func TestRunFatalErrorFails(t *testing.T) {
 		},
 		Root: "ddl",
 	}
-	err := Run(db, opts)
+	err := RunContext(context.Background(), db, opts)
 	if err == nil {
-		t.Fatal("Run() with invalid SQL must fail")
+		t.Fatal("RunContext() with invalid SQL must fail")
 	}
 	if !strings.Contains(err.Error(), "bad.sql") {
 		t.Fatalf("error must carry script path, got: %v", err)
@@ -300,7 +300,7 @@ func TestRunDelimiterScriptWarnsRootCause(t *testing.T) {
 	}
 	// sqlite 下碎片执行报语法错误是预期（fail-loud）；断言的是 WARN 根因
 	// 提示先于/伴随失败出现。
-	_ = Run(db, opts)
+	_ = RunContext(context.Background(), db, opts)
 	if !strings.Contains(buf.String(), "DELIMITER") || !strings.Contains(buf.String(), "不支持 DELIMITER") {
 		t.Errorf("DELIMITER 脚本应打根因 WARN, got: %q", buf.String())
 	}
@@ -476,8 +476,8 @@ func TestRunLockKeyEmptyNoLock(t *testing.T) {
 		FS:      testFS(),
 		Root:    "ddl",
 	}
-	if err := Run(db, opts); err != nil {
-		t.Fatalf("Run() error = %v", err)
+	if err := RunContext(context.Background(), db, opts); err != nil {
+		t.Fatalf("RunContext() error = %v", err)
 	}
 }
 
@@ -493,7 +493,7 @@ func TestRunLockKeyUnsupportedDialectFailClosed(t *testing.T) {
 		Root:    "ddl",
 		LockKey: "mydb+ddl-manifest",
 	}
-	err := Run(db, opts)
+	err := RunContext(context.Background(), db, opts)
 	if !errors.Is(err, gormx.ErrAdvisoryLockUnsupported) {
 		t.Fatalf("sqlite + LockKey 应报 ErrAdvisoryLockUnsupported, got: %v", err)
 	}
