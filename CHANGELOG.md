@@ -1,5 +1,9 @@
 
 
+## [v0.16.1] — 2026-11-30
+
+- - refactor: advisory_lock/migrate 两处 nil-ctx 内联改 contextx.OrBackground（2026-11-30 深挖审计残量收敛，gormx#311 载体）；logx 地板 v0.14.0。
+
 ## [v0.16.0] — 2026-11-29
 
 - refactor(migrate)!: 删除无 ctx 兼容入口 Run(d, opts)（#303）——0 生产调用方（5 处测试已迁 RunContext）。BREAKING 迁移：Run(d, ...) → RunContext(ctx, d, ...)。
