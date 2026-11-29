@@ -29,6 +29,7 @@ import (
 	"github.com/oekit/gormx"
 	"github.com/oekit/gormx/internal/sqltext"
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/contextx"
 	bizerrors "github.com/oekit/pkg/errors"
 	"gorm.io/gorm"
 )
@@ -81,9 +82,7 @@ type Options struct {
 //
 // ctx 为 nil 时按 context.Background() 处理。
 func RunContext(ctx context.Context, d *gorm.DB, opts Options) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = contextx.OrBackground(ctx)
 	exec := func(tx *gorm.DB) error { return runScripts(ctx, tx, opts) }
 	if opts.LockKey == "" {
 		return exec(d)

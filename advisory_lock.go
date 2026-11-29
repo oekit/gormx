@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/contextx"
 	bizerrors "github.com/oekit/pkg/errors"
 	"gorm.io/gorm"
 )
@@ -68,9 +69,7 @@ func RunWithAdvisoryLock(ctx context.Context, db *gorm.DB, key int64, fn func(tx
 	if err != nil {
 		return err
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = contextx.OrBackground(ctx)
 
 	return db.Connection(func(conn *gorm.DB) error {
 		// 拿锁——本连接内阻塞；ctx 取消中断阻塞并返回 ctx 错误
