@@ -1,5 +1,11 @@
 
 
+## [v0.16.0] — 2026-11-29
+
+- refactor(migrate)!: 删除无 ctx 兼容入口 Run(d, opts)（#303）——0 生产调用方（5 处测试已迁 RunContext）。BREAKING 迁移：Run(d, ...) → RunContext(ctx, d, ...)。
+
+关联问题单：gormx#303。
+
 ## [v0.15.3] — 2026-11-24
 
 - docs: CHANGELOG 补齐 v0.15.1/v0.15.2 版本节（tag 快照不可变，本版补上）——并带出新的地板：v0.15.3。
