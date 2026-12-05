@@ -17,3 +17,49 @@ jobs:
     uses: oekit/.github/.github/workflows/go-ci.yml@main
     with:
       go-version: '1.26'
+
+  # 真实 MySQL/PostgreSQL 集成测试（env-gated）：本仓单测以 sqlite 为主，
+  # 唯一 PG 活体测试 TestRepairSequences_LivePG 被 GORMX_TEST_PG_DSN 门控且
+  # 此前 CI 从不设置；MySQL 只到 DryRun/dialector。本 job 起真实 mysql:8.4 /
+  # postgres:17 service，把「必须真库才验得了」的序列/自增、IntSoftDelete、
+  # 事务/嵌套事务、批量插入与方言表达式钉在真实数据库上。DSN 与 service
+  # 的账号密码一致；env 缺失时相关测试自动 t.Skip，不影响其他测试。
+  integration:
+    name: Integration (real MySQL & PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+      - name: Test (env-gated real databases)
+        env:
+          GORMX_TEST_MYSQL_DSN: 'root:root@tcp(127.0.0.1:3306)/test?charset=utf8mb4&parseTime=true&loc=Local'
+          GORMX_TEST_PG_DSN: 'host=127.0.0.1 user=postgres password=postgres dbname=test port=5432 sslmode=disable'
+          GOWORK: 'off'
+        run: go test ./... -count=1 -v
