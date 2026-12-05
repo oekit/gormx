@@ -12,7 +12,7 @@
 //   - 事务提交/回滚 + 嵌套事务（SAVEPOINT，两方言真实行为）；
 //   - CreateInBatches 批量插入（PG RETURNING vs MySQL LastInsertId）与唯一键
 //     冲突的驱动类型化判据（mysql 1062 / pg SQLSTATE 23505）；
-//   - 日期表达式（DATE_SUB / make_interval / DATE / to_char）真实执行。
+//   - 日期表达式（DATE_SUB / make_interval / DATE_FORMAT / to_char）真实执行。
 //
 // 门控：GORMX_TEST_MYSQL_DSN / GORMX_TEST_PG_DSN 各自非空才跑，缺失 t.Skip；
 // 每个测试自行 DROP TABLE IF EXISTS 清理，可重复执行。现有
@@ -588,22 +588,24 @@ func TestIntegrationDialectDateExprs(t *testing.T) {
 		if len(buckets) != 3 {
 			t.Fatalf("DateBucket 得到 %d 个桶 (%v), want 3", len(buckets), buckets)
 		}
+		seen := make(map[string]struct{}, len(buckets))
 		for _, b := range buckets {
 			if b.N != 1 {
 				t.Fatalf("bucket %q 行数 = %d, want 1", b.Bucket, b.N)
 			}
-			// 真库方言差异（本测试实测）：PG 的 to_char 返回文本 YYYY-MM-DD；
-			// MySQL 的 DATE() 在 DSN parseTime=true 下由驱动返回 time.Time，
-			// GORM 扫进 string 得 RFC3339（2026-10-26T00:00:00+08:00），并非
-			// DateBucket 文档承诺的 YYYY-MM-DD 文本；parseTime=false 时才是
-			// 纯日期串。两种形态都取日期前缀校验，SQL 语义（按天分桶）不受影响。
-			day := b.Bucket
-			if len(day) > len("YYYY-MM-DD") {
-				day = day[:len("YYYY-MM-DD")]
+			// 两方言必须是**严格同形**的 YYYY-MM-DD 文本：MySQL 走
+			// DATE_FORMAT、PG 走 to_char，均与 DSN parseTime 选项无关。
+			// 长度/解析同时钉住——RFC3339 等带时刻形态（len>10）直接失败。
+			if len(b.Bucket) != len("2006-01-02") {
+				t.Fatalf("bucket %q 不是 YYYY-MM-DD 文本（长度 %d）", b.Bucket, len(b.Bucket))
 			}
-			if _, err := time.Parse("2006-01-02", day); err != nil {
-				t.Fatalf("bucket %q（归一化 %q）不是 YYYY-MM-DD 日期", b.Bucket, day)
+			if _, err := time.Parse("2006-01-02", b.Bucket); err != nil {
+				t.Fatalf("bucket %q 不是 YYYY-MM-DD 文本: %v", b.Bucket, err)
 			}
+			seen[b.Bucket] = struct{}{}
+		}
+		if len(seen) != 3 {
+			t.Fatalf("三个种子日应得 3 个不同日期桶, got %d (%v)", len(seen), buckets)
 		}
 	})
 }
