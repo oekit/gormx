@@ -249,6 +249,100 @@ func TestIntegrationSequences_Postgres(t *testing.T) {
 	}
 }
 
+// staleSeqCatalog 把 list 固定为 DDL 之前抓取的快照，其余操作走真实 PG：
+// 复刻「枚举快照之后其他会话 DROP 表/序列」的竞态窗口（公开的
+// RepairSequences 会重新枚举，看不到已消失的序列，无法钉住跳过路径）。
+type staleSeqCatalog struct {
+	seqCatalog
+	pairs []seqPair
+}
+
+func (c staleSeqCatalog) list(context.Context) ([]seqPair, error) { return c.pairs, nil }
+
+// TestIntegrationSequences_PostgresConcurrentDDL 真实 PG 并发 DDL 容错：
+// 先建三表三序列并抓枚举快照，再分别模拟「表+序列一起 DROP」（读序列时报
+// 42P01）与「序列存活、归属表 DROP」（读 max 时报 42P01）；修复内核必须
+// 跳过两类已消失序列、照常修复存活序列，且不整批失败。
+func TestIntegrationSequences_PostgresConcurrentDDL(t *testing.T) {
+	dsn := os.Getenv(itPostgres.envVar)
+	if dsn == "" {
+		t.Skip("GORMX_TEST_PG_DSN 未设置（PG 集成专用）")
+	}
+	ctx := context.Background()
+	db := itOpen(t, itPostgres, dsn)
+
+	const (
+		aliveTable   = "gormx_it_seq_race_alive"
+		droppedTable = "gormx_it_seq_race_dropped"
+		orphanTable  = "gormx_it_seq_race_orphan"
+		orphanSeq    = "gormx_it_seq_race_orphan_id_seq"
+	)
+	for _, tbl := range []string{aliveTable, droppedTable, orphanTable} {
+		itDropTable(t, db, tbl)
+	}
+	itMustExec(t, db, "DROP SEQUENCE IF EXISTS "+orphanSeq)
+	t.Cleanup(func() {
+		for _, tbl := range []string{aliveTable, droppedTable, orphanTable} {
+			itDropTable(t, db, tbl)
+		}
+		itMustExec(t, db, "DROP SEQUENCE IF EXISTS "+orphanSeq)
+	})
+
+	// 显式 ID 灌入 + 序列压回低位：三表都是「待修复」形态。
+	for _, tbl := range []string{aliveTable, droppedTable, orphanTable} {
+		itMustExec(t, db, fmt.Sprintf(
+			`CREATE TABLE %s (id bigserial PRIMARY KEY, note text)`, tbl))
+		itMustExec(t, db, fmt.Sprintf(
+			`INSERT INTO %s (id, note) VALUES (101, 'explicit')`, tbl))
+		itMustExec(t, db, fmt.Sprintf(
+			`SELECT setval('%s_id_seq', 1, false)`, tbl))
+	}
+
+	// 枚举快照（竞态窗口的起点）：只保留本测试的三张表。
+	allPairs, err := pgSeqCatalog{db: db}.list(ctx)
+	if err != nil {
+		t.Fatalf("list sequences: %v", err)
+	}
+	var pairs []seqPair
+	for _, p := range allPairs {
+		switch p.Table {
+		case aliveTable, droppedTable, orphanTable:
+			pairs = append(pairs, p)
+		}
+	}
+	if len(pairs) != 3 {
+		t.Fatalf("枚举快照应含 3 个序列, got %v", pairs)
+	}
+
+	// 枚举之后的并发 DDL：
+	//   1) droppedTable 连归属序列一起消失 → 读序列 last_value 报 42P01；
+	//   2) orphanTable 先解除序列归属再 DROP 表 → 序列仍在、归属表消失，
+	//      读 max(id) 报 42P01（覆盖第二个跳过点）。
+	itMustExec(t, db, "DROP TABLE "+droppedTable)
+	itMustExec(t, db, "ALTER SEQUENCE "+orphanSeq+" OWNED BY NONE")
+	itMustExec(t, db, "DROP TABLE "+orphanTable)
+
+	repaired, err := repairSequences(ctx,
+		staleSeqCatalog{seqCatalog: pgSeqCatalog{db: db}, pairs: pairs})
+	if err != nil {
+		t.Fatalf("并发 DDL 下应跳过已消失序列而不是整批失败: %v", err)
+	}
+	if len(repaired) != 1 || repaired[0] != aliveTable {
+		t.Fatalf("repaired = %v, want 仅 [%s]（已消失的不得计入）", repaired, aliveTable)
+	}
+
+	// 存活序列确实被修好：下一自增 id 恰好是 max+1。
+	var id int64
+	if err := db.WithContext(ctx).Raw(fmt.Sprintf(
+		`INSERT INTO %s (note) VALUES ('after-repair') RETURNING id`, aliveTable)).
+		Scan(&id).Error; err != nil {
+		t.Fatalf("修复后插入失败: %v", err)
+	}
+	if id != 102 {
+		t.Fatalf("修复后首个自增 id 应为 102（显式 101 + 1）, got %d", id)
+	}
+}
+
 // TestIntegrationSequences_MySQL 真实 MySQL：无序列概念，RepairSequences
 // 必须显式报 ErrSequenceRepairUnsupported（不是静默成功）；且 AUTO_INCREMENT
 // 在显式 ID 灌入后自行抬高到 max+1——与 PG 的「序列停在低位」相反。

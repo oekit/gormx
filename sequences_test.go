@@ -5,7 +5,9 @@ package gormx
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 
@@ -111,5 +113,145 @@ func mustExec(t *testing.T, db *gorm.DB, sql string) {
 	t.Helper()
 	if err := db.Exec(sql).Error; err != nil {
 		t.Fatalf("exec %q: %v", sql, err)
+	}
+}
+
+// fakeSeqCatalog 是 seqCatalog 的可注入实现：并发 DDL 竞态无法在单测里真实
+// 构造，用函数字段按需注入「序列已消失/权限错误」等形态，钉住分类与跳过逻辑。
+type fakeSeqCatalog struct {
+	listFn  func(ctx context.Context) ([]seqPair, error)
+	stateFn func(ctx context.Context, seq string) (int64, bool, error)
+	maxFn   func(ctx context.Context, table, col string) (int64, error)
+	setFn   func(ctx context.Context, seq string, value int64) error
+}
+
+func (f *fakeSeqCatalog) list(ctx context.Context) ([]seqPair, error) {
+	return f.listFn(ctx)
+}
+
+func (f *fakeSeqCatalog) state(ctx context.Context, seq string) (int64, bool, error) {
+	return f.stateFn(ctx, seq)
+}
+
+func (f *fakeSeqCatalog) maxID(ctx context.Context, table, col string) (int64, error) {
+	return f.maxFn(ctx, table, col)
+}
+
+func (f *fakeSeqCatalog) setVal(ctx context.Context, seq string, value int64) error {
+	return f.setFn(ctx, seq, value)
+}
+
+// TestRepairSequences_SkipsVanishedSequences 并发 DDL 容错：枚举快照里的序列
+// 在逐序列阶段报「已消失」（42P01 类型化 / sql.ErrNoRows / 码邻接文案）时
+// 跳过该序列，其余照常修复；已消失的序列不得进 repaired 清单。
+func TestRepairSequences_SkipsVanishedSequences(t *testing.T) {
+	ctx := context.Background()
+	vanished := &mockPGError{code: "42P01", msg: `ERROR: relation "gone_seq" does not exist (SQLSTATE 42P01)`}
+	pairs := []seqPair{
+		{Seq: "alive_seq", Table: "alive", Col: "id"},
+		{Seq: "gone_state_seq", Table: "gone_state", Col: "id"},
+		{Seq: "gone_max_seq", Table: "gone_max", Col: "id"},
+		{Seq: "gone_set_seq", Table: "gone_set", Col: "id"},
+	}
+	var setCalls []string
+	cat := &fakeSeqCatalog{
+		listFn: func(context.Context) ([]seqPair, error) { return pairs, nil },
+		stateFn: func(_ context.Context, seq string) (int64, bool, error) {
+			switch seq {
+			case "gone_state_seq":
+				return 0, false, fmt.Errorf("wrap: %w", sql.ErrNoRows)
+			default:
+				return 1, false, nil
+			}
+		},
+		maxFn: func(_ context.Context, table, _ string) (int64, error) {
+			switch table {
+			case "gone_max":
+				return 0, fmt.Errorf("wrap: %w", vanished)
+			default:
+				return 100, nil
+			}
+		},
+		setFn: func(_ context.Context, seq string, _ int64) error {
+			if seq == "gone_set_seq" {
+				// 文本码邻接兜底形态：驱动层未透出类型化 SQLState。
+				return errors.New(`ERROR: relation "gone_set_seq" does not exist (SQLSTATE 42P01)`)
+			}
+			setCalls = append(setCalls, seq)
+			return nil
+		},
+	}
+
+	repaired, err := repairSequences(ctx, cat)
+	if err != nil {
+		t.Fatalf("已消失序列应跳过而不是整批失败: %v", err)
+	}
+	if len(repaired) != 1 || repaired[0] != "alive" {
+		t.Fatalf("repaired = %v, want [alive]（已消失的不得计入）", repaired)
+	}
+	if len(setCalls) != 1 || setCalls[0] != "alive_seq" {
+		t.Fatalf("setVal 调用 = %v, want 仅 [alive_seq]", setCalls)
+	}
+}
+
+// TestRepairSequences_NonVanishedErrorAborts 非「已消失」错误仍整批失败并
+// 返回已修复前缀——跳过只针对 42P01/零行，不能把权限等真实故障静默吞掉。
+func TestRepairSequences_NonVanishedErrorAborts(t *testing.T) {
+	ctx := context.Background()
+	denied := &mockPGError{code: "42501", msg: "ERROR: permission denied for sequence broken_seq"}
+	cat := &fakeSeqCatalog{
+		listFn: func(context.Context) ([]seqPair, error) {
+			return []seqPair{
+				{Seq: "ok_seq", Table: "ok", Col: "id"},
+				{Seq: "broken_seq", Table: "broken", Col: "id"},
+			}, nil
+		},
+		stateFn: func(_ context.Context, seq string) (int64, bool, error) {
+			if seq == "broken_seq" {
+				return 0, false, fmt.Errorf("read: %w", denied)
+			}
+			return 1, false, nil
+		},
+		maxFn: func(context.Context, string, string) (int64, error) { return 10, nil },
+		setFn: func(context.Context, string, int64) error { return nil },
+	}
+
+	repaired, err := repairSequences(ctx, cat)
+	if err == nil {
+		t.Fatal("权限错误必须返回 error，不能被当成已消失跳过")
+	}
+	var pgErr *mockPGError
+	if !errors.As(err, &pgErr) || pgErr.SQLState() != "42501" {
+		t.Fatalf("错误链应保留原始 SQLSTATE 42501, got %v", err)
+	}
+	if len(repaired) != 1 || repaired[0] != "ok" {
+		t.Fatalf("repaired = %v, want [ok]（已修复前缀）", repaired)
+	}
+}
+
+// TestIsVanishedSequence 错误分类判据：类型化 42P01 与零行可跳过；其它
+// SQLSTATE、裸 "42P01" 数字、无码文案都不算「已消失」（窄判据）。
+func TestIsVanishedSequence(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"sql.ErrNoRows", sql.ErrNoRows, true},
+		{"wrapped sql.ErrNoRows", fmt.Errorf("scan: %w", sql.ErrNoRows), true},
+		{"typed 42P01", &mockPGError{code: "42P01", msg: "relation does not exist"}, true},
+		{"wrapped typed 42P01", fmt.Errorf("read: %w", &mockPGError{code: "42P01", msg: "x"}), true},
+		{"typed 42501", &mockPGError{code: "42501", msg: "permission denied"}, false},
+		{"text code-adjacent", errors.New(`ERROR: relation "a" does not exist (SQLSTATE 42P01)`), true},
+		{"bare 42P01 digits", errors.New("syntax error at column 42P01"), false},
+		{"text without code", errors.New(`relation "a" does not exist`), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isVanishedSequence(c.err); got != c.want {
+				t.Fatalf("isVanishedSequence(%v) = %v, want %v", c.err, got, c.want)
+			}
+		})
 	}
 }

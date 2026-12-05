@@ -24,8 +24,8 @@ import (
 
 // itBatchUser 用字符串主键：本测试只验 BatchCreate 的多行 INSERT 与唯一冲突
 // 映射，不需要自增列。字符串主键同时避免在 PG 上创建 serial 序列——根包
-// RepairSequences 会枚举全库序列，而 go test ./... 的包间并行会让「枚举后
-// 表被并发 DROP」暴露失败（实测 42P01），影响本测试的独立性。
+// RepairSequences 会枚举全库序列；虽然它已对并发 DDL 下「枚举后表被 DROP」
+// 做 42P01 跳过（尽力而为），测试仍不共享序列面，保持包间并行的独立性。
 type itBatchUser struct {
 	ID    string `gorm:"primaryKey;size:36"`
 	Name  string `gorm:"size:64;not null"`
