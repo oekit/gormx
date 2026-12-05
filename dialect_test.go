@@ -187,7 +187,7 @@ func TestDateBucketExpr_DialectSQL(t *testing.T) {
 		build   func() *gorm.DB
 		wantSQL string
 	}{
-		{"mysql", func() *gorm.DB { return newMySQLDryRunDB(t) }, "DATE(`created_at`)"},
+		{"mysql", func() *gorm.DB { return newMySQLDryRunDB(t) }, "DATE_FORMAT(`created_at`, '%Y-%m-%d')"},
 		{"postgres", func() *gorm.DB { return newPostgresDryRunDB(t) }, `to_char("created_at", 'YYYY-MM-DD')`},
 	}
 	for _, c := range cases {

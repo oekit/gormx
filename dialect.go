@@ -77,9 +77,19 @@ func TodayMinusDays(db *gorm.DB, days int) gclause.Expr {
 // （gormx#189），用于按天分桶聚合（GROUP BY / 比较日期边界）；column 经
 // [QuoteIdentifier] 引用：
 //
-//	mysql:    DATE(`col`)
+//	mysql:    DATE_FORMAT(`col`, '%Y-%m-%d')
 //	postgres: to_char("col", 'YYYY-MM-DD')
 //	sqlite:   date(`col`)
+//
+// 返回形态：三方言一律是 `YYYY-MM-DD` 的**文本**（不是 DATE 类型）。MySQL
+// 用 DATE_FORMAT 而非 DATE() 就是为了钉住这一点——DATE() 的返回是 DATE
+// 类型，DSN 开 parseTime=true 时驱动会把它转成 time.Time，GORM 扫进 string
+// 得 RFC3339（形如 2026-10-26T00:00:00+08:00），与 PG to_char/sqlite date()
+// 的文本形态不一致；文本化后与 DSN 的 parseTime 选项无关。
+//
+// 时区语义：按「数据库会话返回该列值时的时区」格式化，本助手不做跨时区
+// 换算——MySQL TIMESTAMP、PG timestamptz 由会话时区决定（MySQL time_zone /
+// PG TimeZone），DATETIME、PG timestamp 按存储字面值，sqlite 按存储文本。
 //
 // column 语义：日期/时间列（DATETIME/TIMESTAMP/timestamptz/date）。sqlite
 // 的 date() 要求列值为 ISO8601 形态（'YYYY-MM-DD…'）；text 列存非 ISO 形态
@@ -93,7 +103,9 @@ func DateBucket(db *gorm.DB, column string) gclause.Expr {
 	d := dialectorOf(db)
 	switch d.Name() {
 	case "mysql":
-		return gclause.Expr{SQL: "DATE(" + col + ")"}
+		// DATE_FORMAT 自 MySQL 3.23 起可用（5.7/8.x 均支持），返回文本；
+		// 与 DATE() 同属非 sargable 表达式，索引/语义面零差异。
+		return gclause.Expr{SQL: "DATE_FORMAT(" + col + ", '%Y-%m-%d')"}
 	case "postgres":
 		return gclause.Expr{SQL: "to_char(" + col + ", 'YYYY-MM-DD')"}
 	case "sqlite":

@@ -12,7 +12,7 @@
 //   - 事务提交/回滚 + 嵌套事务（SAVEPOINT，两方言真实行为）；
 //   - CreateInBatches 批量插入（PG RETURNING vs MySQL LastInsertId）与唯一键
 //     冲突的驱动类型化判据（mysql 1062 / pg SQLSTATE 23505）；
-//   - 日期表达式（DATE_SUB / make_interval / DATE / to_char）真实执行。
+//   - 日期表达式（DATE_SUB / make_interval / DATE_FORMAT / to_char）真实执行。
 //
 // 门控：GORMX_TEST_MYSQL_DSN / GORMX_TEST_PG_DSN 各自非空才跑，缺失 t.Skip；
 // 每个测试自行 DROP TABLE IF EXISTS 清理，可重复执行。现有
@@ -246,6 +246,100 @@ func TestIntegrationSequences_Postgres(t *testing.T) {
 	}
 	if itListContains(again, "gormx_it_seq") {
 		t.Fatalf("二次运行不应再修复 gormx_it_seq: %v", again)
+	}
+}
+
+// staleSeqCatalog 把 list 固定为 DDL 之前抓取的快照，其余操作走真实 PG：
+// 复刻「枚举快照之后其他会话 DROP 表/序列」的竞态窗口（公开的
+// RepairSequences 会重新枚举，看不到已消失的序列，无法钉住跳过路径）。
+type staleSeqCatalog struct {
+	seqCatalog
+	pairs []seqPair
+}
+
+func (c staleSeqCatalog) list(context.Context) ([]seqPair, error) { return c.pairs, nil }
+
+// TestIntegrationSequences_PostgresConcurrentDDL 真实 PG 并发 DDL 容错：
+// 先建三表三序列并抓枚举快照，再分别模拟「表+序列一起 DROP」（读序列时报
+// 42P01）与「序列存活、归属表 DROP」（读 max 时报 42P01）；修复内核必须
+// 跳过两类已消失序列、照常修复存活序列，且不整批失败。
+func TestIntegrationSequences_PostgresConcurrentDDL(t *testing.T) {
+	dsn := os.Getenv(itPostgres.envVar)
+	if dsn == "" {
+		t.Skip("GORMX_TEST_PG_DSN 未设置（PG 集成专用）")
+	}
+	ctx := context.Background()
+	db := itOpen(t, itPostgres, dsn)
+
+	const (
+		aliveTable   = "gormx_it_seq_race_alive"
+		droppedTable = "gormx_it_seq_race_dropped"
+		orphanTable  = "gormx_it_seq_race_orphan"
+		orphanSeq    = "gormx_it_seq_race_orphan_id_seq"
+	)
+	for _, tbl := range []string{aliveTable, droppedTable, orphanTable} {
+		itDropTable(t, db, tbl)
+	}
+	itMustExec(t, db, "DROP SEQUENCE IF EXISTS "+orphanSeq)
+	t.Cleanup(func() {
+		for _, tbl := range []string{aliveTable, droppedTable, orphanTable} {
+			itDropTable(t, db, tbl)
+		}
+		itMustExec(t, db, "DROP SEQUENCE IF EXISTS "+orphanSeq)
+	})
+
+	// 显式 ID 灌入 + 序列压回低位：三表都是「待修复」形态。
+	for _, tbl := range []string{aliveTable, droppedTable, orphanTable} {
+		itMustExec(t, db, fmt.Sprintf(
+			`CREATE TABLE %s (id bigserial PRIMARY KEY, note text)`, tbl))
+		itMustExec(t, db, fmt.Sprintf(
+			`INSERT INTO %s (id, note) VALUES (101, 'explicit')`, tbl))
+		itMustExec(t, db, fmt.Sprintf(
+			`SELECT setval('%s_id_seq', 1, false)`, tbl))
+	}
+
+	// 枚举快照（竞态窗口的起点）：只保留本测试的三张表。
+	allPairs, err := pgSeqCatalog{db: db}.list(ctx)
+	if err != nil {
+		t.Fatalf("list sequences: %v", err)
+	}
+	var pairs []seqPair
+	for _, p := range allPairs {
+		switch p.Table {
+		case aliveTable, droppedTable, orphanTable:
+			pairs = append(pairs, p)
+		}
+	}
+	if len(pairs) != 3 {
+		t.Fatalf("枚举快照应含 3 个序列, got %v", pairs)
+	}
+
+	// 枚举之后的并发 DDL：
+	//   1) droppedTable 连归属序列一起消失 → 读序列 last_value 报 42P01；
+	//   2) orphanTable 先解除序列归属再 DROP 表 → 序列仍在、归属表消失，
+	//      读 max(id) 报 42P01（覆盖第二个跳过点）。
+	itMustExec(t, db, "DROP TABLE "+droppedTable)
+	itMustExec(t, db, "ALTER SEQUENCE "+orphanSeq+" OWNED BY NONE")
+	itMustExec(t, db, "DROP TABLE "+orphanTable)
+
+	repaired, err := repairSequences(ctx,
+		staleSeqCatalog{seqCatalog: pgSeqCatalog{db: db}, pairs: pairs})
+	if err != nil {
+		t.Fatalf("并发 DDL 下应跳过已消失序列而不是整批失败: %v", err)
+	}
+	if len(repaired) != 1 || repaired[0] != aliveTable {
+		t.Fatalf("repaired = %v, want 仅 [%s]（已消失的不得计入）", repaired, aliveTable)
+	}
+
+	// 存活序列确实被修好：下一自增 id 恰好是 max+1。
+	var id int64
+	if err := db.WithContext(ctx).Raw(fmt.Sprintf(
+		`INSERT INTO %s (note) VALUES ('after-repair') RETURNING id`, aliveTable)).
+		Scan(&id).Error; err != nil {
+		t.Fatalf("修复后插入失败: %v", err)
+	}
+	if id != 102 {
+		t.Fatalf("修复后首个自增 id 应为 102（显式 101 + 1）, got %d", id)
 	}
 }
 
@@ -588,22 +682,24 @@ func TestIntegrationDialectDateExprs(t *testing.T) {
 		if len(buckets) != 3 {
 			t.Fatalf("DateBucket 得到 %d 个桶 (%v), want 3", len(buckets), buckets)
 		}
+		seen := make(map[string]struct{}, len(buckets))
 		for _, b := range buckets {
 			if b.N != 1 {
 				t.Fatalf("bucket %q 行数 = %d, want 1", b.Bucket, b.N)
 			}
-			// 真库方言差异（本测试实测）：PG 的 to_char 返回文本 YYYY-MM-DD；
-			// MySQL 的 DATE() 在 DSN parseTime=true 下由驱动返回 time.Time，
-			// GORM 扫进 string 得 RFC3339（2026-10-26T00:00:00+08:00），并非
-			// DateBucket 文档承诺的 YYYY-MM-DD 文本；parseTime=false 时才是
-			// 纯日期串。两种形态都取日期前缀校验，SQL 语义（按天分桶）不受影响。
-			day := b.Bucket
-			if len(day) > len("YYYY-MM-DD") {
-				day = day[:len("YYYY-MM-DD")]
+			// 两方言必须是**严格同形**的 YYYY-MM-DD 文本：MySQL 走
+			// DATE_FORMAT、PG 走 to_char，均与 DSN parseTime 选项无关。
+			// 长度/解析同时钉住——RFC3339 等带时刻形态（len>10）直接失败。
+			if len(b.Bucket) != len("2006-01-02") {
+				t.Fatalf("bucket %q 不是 YYYY-MM-DD 文本（长度 %d）", b.Bucket, len(b.Bucket))
 			}
-			if _, err := time.Parse("2006-01-02", day); err != nil {
-				t.Fatalf("bucket %q（归一化 %q）不是 YYYY-MM-DD 日期", b.Bucket, day)
+			if _, err := time.Parse("2006-01-02", b.Bucket); err != nil {
+				t.Fatalf("bucket %q 不是 YYYY-MM-DD 文本: %v", b.Bucket, err)
 			}
+			seen[b.Bucket] = struct{}{}
+		}
+		if len(seen) != 3 {
+			t.Fatalf("三个种子日应得 3 个不同日期桶, got %d (%v)", len(seen), buckets)
 		}
 	})
 }
