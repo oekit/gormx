@@ -1,5 +1,9 @@
 
 
+## [v0.16.2] — 2026-12-05
+
+- fix(dialect): MySQL DateBucket 统一返回 YYYY-MM-DD 文本（DATE_FORMAT 与 PG to_char/sqlite date 同形；parseTime=true 下不再返回 RFC3339；godoc 补三方言文本与时区语义）。fix(sequences): RepairSequences 对并发 DDL 尽力而为——读 last_value/读表 MAX/setval 遇序列或表已消失（SQLSTATE 42P01 / sql.ErrNoRows）跳过不整批失败，权限/连接等仍 fail-loud；真实 PG 竞态注入测试。
+
 ## [v0.16.1] — 2026-11-30
 
 - - refactor: advisory_lock/migrate 两处 nil-ctx 内联改 contextx.OrBackground（2026-11-30 深挖审计残量收敛，gormx#311 载体）；logx 地板 v0.14.0。
