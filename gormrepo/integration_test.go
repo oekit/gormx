@@ -108,6 +108,70 @@ func testBatchCreateLive(t *testing.T, dialect, envVar string, open func(string)
 	if !errors.Is(err, crud.ErrDuplicateKey) {
 		t.Fatalf("BatchCreate 唯一冲突应映射为 crud.ErrDuplicateKey, got %v", err)
 	}
+
+	// #345：SkipDefaultTransaction=true 下跨批次插入，第 2 批冲突必须整批回滚（0 新增行）。
+	noDefaultTxDB := db.Session(&gorm.Session{SkipDefaultTransaction: true})
+	noDefaultTxRepo := NewGormRepository[itBatchUser, string](noDefaultTxDB)
+	crossBatch := []*itBatchUser{
+		{ID: "cb-1", Name: "cb-1", Email: "cb1@example.com"},
+		{ID: "cb-2", Name: "cb-2", Email: "cb2@example.com"},
+		{ID: "cb-3", Name: "cb-3", Email: "cb1@example.com"}, // 第 2 批与第 1 批冲突
+		{ID: "cb-4", Name: "cb-4", Email: "cb4@example.com"},
+	}
+	err = noDefaultTxRepo.BatchCreate(ctx, crossBatch, 2)
+	if !errors.Is(err, crud.ErrDuplicateKey) {
+		t.Fatalf("SkipDefaultTransaction BatchCreate err = %v, want crud.ErrDuplicateKey", err)
+	}
+	var cbCount int64
+	if err := db.Model(&itBatchUser{}).Where("id LIKE ?", "cb-%").Count(&cbCount).Error; err != nil {
+		t.Fatalf("count cb rows: %v", err)
+	}
+	if cbCount != 0 {
+		t.Fatalf("SkipDefaultTransaction=true 下跨批次失败必须整批回滚，got %d rows persisted", cbCount)
+	}
+
+	// #343 / #344：真库 FOR UPDATE 下 SetAfterUpdateTx 写同行不自阻塞且错误整体回滚；
+	// SetAfterDeleteTx 报错整体回滚。
+	type itReq struct{ Name string }
+	svc := crud.NewBaseService[itBatchUser, string, itReq, itReq](repo).
+		SetUpdateEntity(func(e *itBatchUser, r *itReq) { e.Name = r.Name })
+
+	updateHookErr := errors.New("live tx update rollback")
+	svc.SetAfterUpdateTx(func(ctx context.Context, entity *itBatchUser, txRepo crud.Repository[itBatchUser, string]) error {
+		inTx, getErr := txRepo.GetByID(ctx, entity.ID)
+		if getErr != nil {
+			return getErr
+		}
+		if inTx.Name != "updated-in-tx" {
+			return fmt.Errorf("in-tx Name = %q, want updated-in-tx", inTx.Name)
+		}
+		// 真 MySQL/PG 下对 FOR UPDATE 锁定行再次更新：同一 tx 句柄不得自阻塞
+		if _, updErr := txRepo.UpdateFields(ctx, entity.ID, map[string]any{"name": "hook-touched"}); updErr != nil {
+			return updErr
+		}
+		return updateHookErr
+	})
+	if _, updErr := svc.Update(ctx, "user-00", &itReq{Name: "updated-in-tx"}); !errors.Is(updErr, updateHookErr) {
+		t.Fatalf("live Update err = %v, want %v", updErr, updateHookErr)
+	}
+	reloaded, getErr := repo.GetByID(ctx, "user-00")
+	if getErr != nil || reloaded.Name != "user-00" {
+		t.Fatalf("live Update 回滚后 user-00 应保持原值，got %+v err=%v", reloaded, getErr)
+	}
+
+	deleteHookErr := errors.New("live tx delete rollback")
+	svc.SetAfterDeleteTx(func(ctx context.Context, id string, txRepo crud.Repository[itBatchUser, string]) error {
+		if _, gErr := txRepo.GetByID(ctx, id); !errors.Is(gErr, crud.ErrNotFound) {
+			return fmt.Errorf("in-tx afterDelete expected ErrNotFound, got %v", gErr)
+		}
+		return deleteHookErr
+	})
+	if delErr := svc.Delete(ctx, "user-00"); !errors.Is(delErr, deleteHookErr) {
+		t.Fatalf("live Delete err = %v, want %v", delErr, deleteHookErr)
+	}
+	if _, gErr := repo.GetByID(ctx, "user-00"); gErr != nil {
+		t.Fatalf("live Delete 钩子报错后 user-00 必须回滚恢复，got err=%v", gErr)
+	}
 }
 
 // openRepoIntegrationDB 打开活体连接并轮询 Ping（service/容器刚起时仍可

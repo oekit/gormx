@@ -425,3 +425,224 @@ func TestBaseService_List_OverflowPageEchoFallsBack(t *testing.T) {
 		t.Errorf("未溢出的越界页码 999999 应照实回显（空集页）, got %d", resp.Page)
 	}
 }
+
+// trackingTxRepo 是可观测 RunInTx 调用与独立事务视图实例的测试桩（#343 / #344）。
+type trackingTxRepo struct {
+	*stubRepo
+	txView     *stubTxRepo
+	txCalled   int
+	rolledBack int
+	committed  int
+}
+
+func (r *trackingTxRepo) RunInTx(_ context.Context, fn func(repo Repository[stubEntity, int64]) error) error {
+	r.txCalled++
+	if err := fn(r.txView); err != nil {
+		r.rolledBack++
+		return err
+	}
+	r.committed++
+	return nil
+}
+
+func (r *trackingTxRepo) GetByIDForUpdate(ctx context.Context, id int64) (*stubEntity, error) {
+	return r.GetByID(ctx, id)
+}
+
+// TestBaseService_Delete_TxPath_Symmetric（#343）：repo 实现 TxRepository 时
+// Delete 走 deleteInTx（afterDelete 报错整体回滚）；不支持时回退 deleteNoTx。
+func TestBaseService_Delete_TxPath_Symmetric(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("TxRepository：afterDelete 报错时事务回滚", func(t *testing.T) {
+		base := &stubRepo{delRows: 1}
+		txRepo := &trackingTxRepo{stubRepo: base, txView: &stubTxRepo{base}}
+		afterErr := errors.New("after delete failed")
+
+		svc := newStubService(txRepo).SetAfterDelete(func(_ context.Context, _ int64) error {
+			return afterErr
+		})
+		if err := svc.Delete(ctx, 9); !errors.Is(err, afterErr) {
+			t.Fatalf("Delete err = %v, want %v", err, afterErr)
+		}
+		if txRepo.txCalled != 1 || txRepo.rolledBack != 1 || txRepo.committed != 0 {
+			t.Errorf("tx state = called:%d rolledBack:%d committed:%d, want 1/1/0",
+				txRepo.txCalled, txRepo.rolledBack, txRepo.committed)
+		}
+	})
+
+	t.Run("TxRepository：rows==0 映射 not-found 且事务回滚、不调 afterDelete", func(t *testing.T) {
+		base := &stubRepo{delRows: 0}
+		txRepo := &trackingTxRepo{stubRepo: base, txView: &stubTxRepo{base}}
+		afterRan := false
+
+		svc := newStubService(txRepo).
+			SetAfterDelete(func(_ context.Context, _ int64) error {
+				afterRan = true
+				return nil
+			}).
+			SetAfterDeleteTx(func(_ context.Context, _ int64, _ Repository[stubEntity, int64]) error {
+				afterRan = true
+				return nil
+			})
+		err := svc.Delete(ctx, 9)
+		assertNotFound(t, err)
+		if afterRan {
+			t.Error("rows==0 时不应触发 afterDelete / afterDeleteTx")
+		}
+		if txRepo.txCalled != 1 || txRepo.rolledBack != 1 || txRepo.committed != 0 {
+			t.Errorf("tx state = called:%d rolledBack:%d committed:%d, want 1/1/0",
+				txRepo.txCalled, txRepo.rolledBack, txRepo.committed)
+		}
+	})
+
+	t.Run("非 TxRepository：维持无事务回退行为", func(t *testing.T) {
+		stub := &stubRepo{delRows: 1}
+		afterErr := errors.New("after delete no-tx")
+		svc := newStubService(stub).SetAfterDelete(func(_ context.Context, _ int64) error {
+			return afterErr
+		})
+		if err := svc.Delete(ctx, 9); !errors.Is(err, afterErr) {
+			t.Fatalf("Delete err = %v, want %v", err, afterErr)
+		}
+	})
+}
+
+// TestBaseService_TxHooks_OrderAndRepoPropagation（#344）：验证 Set*Tx 钩子的
+// 执行顺序（先旧钩子再 Tx 钩子）以及传入的 Repository 实例（事务路径为 RunInTx
+// 的事务视图，无事务路径回退为 s.repo）。
+func TestBaseService_TxHooks_OrderAndRepoPropagation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("Update 事务路径：顺序与 txRepo 透传", func(t *testing.T) {
+		base := &stubRepo{getEntity: &stubEntity{ID: 7, Name: "old"}, updRows: 1}
+		txView := &stubTxRepo{base}
+		txRepo := &trackingTxRepo{stubRepo: base, txView: txView}
+
+		var order []string
+		var beforeGotRepo, afterGotRepo Repository[stubEntity, int64]
+		svc := newStubService(txRepo).
+			SetBeforeUpdate(func(_ context.Context, _ int64, _ *svcUpdateReq, _ *stubEntity) error {
+				order = append(order, "before")
+				return nil
+			}).
+			SetBeforeUpdateTx(func(_ context.Context, _ int64, _ *svcUpdateReq, _ *stubEntity, r Repository[stubEntity, int64]) error {
+				order = append(order, "beforeTx")
+				beforeGotRepo = r
+				return nil
+			}).
+			SetAfterUpdate(func(_ context.Context, _ *stubEntity) error {
+				order = append(order, "after")
+				return nil
+			}).
+			SetAfterUpdateTx(func(_ context.Context, _ *stubEntity, r Repository[stubEntity, int64]) error {
+				order = append(order, "afterTx")
+				afterGotRepo = r
+				return nil
+			})
+
+		if _, err := svc.Update(ctx, 7, &svcUpdateReq{Name: "new"}); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		wantOrder := []string{"before", "beforeTx", "after", "afterTx"}
+		if len(order) != len(wantOrder) {
+			t.Fatalf("hook order = %v, want %v", order, wantOrder)
+		}
+		for i := range wantOrder {
+			if order[i] != wantOrder[i] {
+				t.Errorf("order[%d] = %q, want %q", i, order[i], wantOrder[i])
+			}
+		}
+		if beforeGotRepo != txView || afterGotRepo != txView {
+			t.Errorf("tx hooks 必须收到 RunInTx 产出的 txView，got before=%p after=%p want=%p",
+				beforeGotRepo, afterGotRepo, txView)
+		}
+	})
+
+	t.Run("Update 无事务路径：txRepo 回退为 s.repo", func(t *testing.T) {
+		stub := &stubRepo{getEntity: &stubEntity{ID: 7, Name: "old"}, updRows: 1}
+		var beforeGotRepo, afterGotRepo Repository[stubEntity, int64]
+		svc := newStubService(stub).
+			SetBeforeUpdateTx(func(_ context.Context, _ int64, _ *svcUpdateReq, _ *stubEntity, r Repository[stubEntity, int64]) error {
+				beforeGotRepo = r
+				return nil
+			}).
+			SetAfterUpdateTx(func(_ context.Context, _ *stubEntity, r Repository[stubEntity, int64]) error {
+				afterGotRepo = r
+				return nil
+			})
+		if _, err := svc.Update(ctx, 7, &svcUpdateReq{Name: "new"}); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		if beforeGotRepo != stub || afterGotRepo != stub {
+			t.Errorf("无事务路径 txRepo 应回退 s.repo，got before=%p after=%p want=%p",
+				beforeGotRepo, afterGotRepo, stub)
+		}
+	})
+
+	t.Run("Delete 事务路径：顺序与 txRepo 透传", func(t *testing.T) {
+		base := &stubRepo{delRows: 1}
+		txView := &stubTxRepo{base}
+		txRepo := &trackingTxRepo{stubRepo: base, txView: txView}
+
+		var order []string
+		var beforeGotRepo, afterGotRepo Repository[stubEntity, int64]
+		svc := newStubService(txRepo).
+			SetBeforeDelete(func(_ context.Context, _ int64) error {
+				order = append(order, "before")
+				return nil
+			}).
+			SetBeforeDeleteTx(func(_ context.Context, _ int64, r Repository[stubEntity, int64]) error {
+				order = append(order, "beforeTx")
+				beforeGotRepo = r
+				return nil
+			}).
+			SetAfterDelete(func(_ context.Context, _ int64) error {
+				order = append(order, "after")
+				return nil
+			}).
+			SetAfterDeleteTx(func(_ context.Context, _ int64, r Repository[stubEntity, int64]) error {
+				order = append(order, "afterTx")
+				afterGotRepo = r
+				return nil
+			})
+
+		if err := svc.Delete(ctx, 7); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		wantOrder := []string{"before", "beforeTx", "after", "afterTx"}
+		if len(order) != len(wantOrder) {
+			t.Fatalf("hook order = %v, want %v", order, wantOrder)
+		}
+		for i := range wantOrder {
+			if order[i] != wantOrder[i] {
+				t.Errorf("order[%d] = %q, want %q", i, order[i], wantOrder[i])
+			}
+		}
+		if beforeGotRepo != txView || afterGotRepo != txView {
+			t.Errorf("tx hooks 必须收到 RunInTx 产出的 txView，got before=%p after=%p want=%p",
+				beforeGotRepo, afterGotRepo, txView)
+		}
+	})
+
+	t.Run("Delete 无事务路径：txRepo 回退为 s.repo", func(t *testing.T) {
+		stub := &stubRepo{delRows: 1}
+		var beforeGotRepo, afterGotRepo Repository[stubEntity, int64]
+		svc := newStubService(stub).
+			SetBeforeDeleteTx(func(_ context.Context, _ int64, r Repository[stubEntity, int64]) error {
+				beforeGotRepo = r
+				return nil
+			}).
+			SetAfterDeleteTx(func(_ context.Context, _ int64, r Repository[stubEntity, int64]) error {
+				afterGotRepo = r
+				return nil
+			})
+		if err := svc.Delete(ctx, 7); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if beforeGotRepo != stub || afterGotRepo != stub {
+			t.Errorf("无事务路径 txRepo 应回退 s.repo，got before=%p after=%p want=%p",
+				beforeGotRepo, afterGotRepo, stub)
+		}
+	})
+}

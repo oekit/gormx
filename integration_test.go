@@ -703,3 +703,54 @@ func TestIntegrationDialectDateExprs(t *testing.T) {
 		}
 	})
 }
+
+type itSoftDeleteUniqueRow struct {
+	ID      int64         `gorm:"primaryKey;autoIncrement"`
+	Code    string        `gorm:"column:code;size:64;not null"`
+	Deleted IntSoftDelete `gorm:"column:deleted;softDelete;default:0"`
+}
+
+func (itSoftDeleteUniqueRow) TableName() string { return "gormx_it_sd_unique" }
+
+// TestIntegrationIntSoftDelete_UniqueAlive 真库钉子测试（#346）：
+//   - PostgreSQL：执行 UniqueAliveIndexSQL 生成的部分唯一索引 DDL；
+//   - MySQL：执行 IntSoftDelete 文档推荐的虚拟生成列 + 普通唯一索引 DDL；
+//
+// 两方言均验证「活跃行重复撞 IsUniqueViolation → 软删 → 同键重建成功 → 再重复撞 IsUniqueViolation」。
+func TestIntegrationIntSoftDelete_UniqueAlive(t *testing.T) {
+	itEachBackend(t, func(t *testing.T, backend itBackend, db *gorm.DB) {
+		const table = "gormx_it_sd_unique"
+		itResetTable(t, db, &itSoftDeleteUniqueRow{}, table)
+		ctx := context.Background()
+
+		switch backend.name {
+		case "postgres":
+			ddl, err := UniqueAliveIndexSQL("postgres", "ux_gormx_it_sd_unique_code", table, "deleted", "code")
+			if err != nil {
+				t.Fatalf("UniqueAliveIndexSQL: %v", err)
+			}
+			itMustExec(t, db, ddl)
+		case "mysql":
+			itMustExec(t, db, `ALTER TABLE gormx_it_sd_unique
+				ADD COLUMN alive_flag TINYINT GENERATED ALWAYS AS (CASE WHEN deleted = 0 THEN 1 ELSE NULL END) VIRTUAL,
+				ADD UNIQUE INDEX ux_gormx_it_sd_unique_code (code, alive_flag)`)
+		}
+
+		first := &itSoftDeleteUniqueRow{Code: "biz-key-1"}
+		if err := db.WithContext(ctx).Create(first).Error; err != nil {
+			t.Fatalf("first Create: %v", err)
+		}
+		if err := db.WithContext(ctx).Create(&itSoftDeleteUniqueRow{Code: "biz-key-1"}).Error; !IsUniqueViolation(err) {
+			t.Fatalf("duplicate alive err = %v, want IsUniqueViolation=true", err)
+		}
+		if err := db.WithContext(ctx).Delete(first).Error; err != nil {
+			t.Fatalf("soft Delete: %v", err)
+		}
+		if err := db.WithContext(ctx).Create(&itSoftDeleteUniqueRow{Code: "biz-key-1"}).Error; err != nil {
+			t.Fatalf("recreate after soft delete must succeed, got %v", err)
+		}
+		if err := db.WithContext(ctx).Create(&itSoftDeleteUniqueRow{Code: "biz-key-1"}).Error; !IsUniqueViolation(err) {
+			t.Fatalf("duplicate after recreate err = %v, want IsUniqueViolation=true", err)
+		}
+	})
+}

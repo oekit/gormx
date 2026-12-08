@@ -69,11 +69,23 @@ func (r *GormRepository[T, ID]) Create(ctx context.Context, entity *T) error {
 
 // BatchCreate 批量创建记录。同 Create 不套查询装饰器。
 // 唯一键冲突统一映射为 crud.ErrDuplicateKey 哨兵（gormx#181）。
+//
+// 原子性契约（gormx#345）：显式以 Transaction 包裹整次 CreateInBatches，
+// 即使底层 *gorm.DB 配置了 SkipDefaultTransaction: true，跨多批次插入中途失败
+// 也会整批回滚，不会出现前序批次已独立提交的部分落库边界（进而避免上层缓存/
+// 布隆过滤器装饰器漏补录导致已落库行恒 ErrNotFound）。
+// 空切片直接返回 nil，不开启空事务。
 func (r *GormRepository[T, ID]) BatchCreate(ctx context.Context, entities []*T, batchSize int) error {
+	if len(entities) == 0 {
+		return nil
+	}
 	if batchSize <= 0 {
 		batchSize = 100
 	}
-	return wrapUniqueViolation(r.db.WithContext(ctx).CreateInBatches(entities, batchSize).Error)
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return tx.CreateInBatches(entities, batchSize).Error
+	})
+	return wrapUniqueViolation(err)
 }
 
 // wrapUniqueViolation 把唯一键冲突的驱动原始错误统一映射到

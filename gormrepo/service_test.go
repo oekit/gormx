@@ -896,3 +896,375 @@ func TestGormRepository_RunInTx_Rollback(t *testing.T) {
 		t.Errorf("tx rollback failed: %d rows persisted", count)
 	}
 }
+
+// nonTxRepoWrapper 刻意屏蔽 TxRepository 接口，仅暴露 crud.Repository，
+// 用于钉住非事务仓储在 Delete / Update 下的回退语义（#343）。
+type nonTxRepoWrapper struct {
+	inner crud.Repository[testUser, int64]
+}
+
+func (w nonTxRepoWrapper) GetByID(ctx context.Context, id int64) (*testUser, error) {
+	return w.inner.GetByID(ctx, id)
+}
+func (w nonTxRepoWrapper) GetOne(ctx context.Context, q *crud.Query) (*testUser, error) {
+	return w.inner.GetOne(ctx, q)
+}
+func (w nonTxRepoWrapper) GetByCondition(ctx context.Context, query any, args ...any) (*testUser, error) {
+	return w.inner.GetByCondition(ctx, query, args...)
+}
+func (w nonTxRepoWrapper) List(ctx context.Context, q *crud.Query) ([]testUser, int64, error) {
+	return w.inner.List(ctx, q)
+}
+func (w nonTxRepoWrapper) Exists(ctx context.Context, q *crud.Query) (bool, error) {
+	return w.inner.Exists(ctx, q)
+}
+func (w nonTxRepoWrapper) Count(ctx context.Context, q *crud.Query) (int64, error) {
+	return w.inner.Count(ctx, q)
+}
+func (w nonTxRepoWrapper) Create(ctx context.Context, entity *testUser) error {
+	return w.inner.Create(ctx, entity)
+}
+func (w nonTxRepoWrapper) BatchCreate(ctx context.Context, entities []*testUser, batchSize int) error {
+	return w.inner.BatchCreate(ctx, entities, batchSize)
+}
+func (w nonTxRepoWrapper) Update(ctx context.Context, entity *testUser, opts ...crud.UpdateOption) (int64, error) {
+	return w.inner.Update(ctx, entity, opts...)
+}
+func (w nonTxRepoWrapper) UpdateFields(ctx context.Context, id int64, fields map[string]any) (int64, error) {
+	return w.inner.UpdateFields(ctx, id, fields)
+}
+func (w nonTxRepoWrapper) Delete(ctx context.Context, id int64) (int64, error) {
+	return w.inner.Delete(ctx, id)
+}
+func (w nonTxRepoWrapper) BatchDelete(ctx context.Context, ids []int64) (int64, error) {
+	return w.inner.BatchDelete(ctx, ids)
+}
+
+// TestBaseService_Delete_TxPath_AfterDeleteRollsBack 钉子测试（#343）：
+// 支持 TxRepository 的仓储在 afterDelete 报错时整事务回滚、行仍在库中；
+// 不支持 TxRepository 时保持原无事务行为（行已删）。
+func TestBaseService_Delete_TxPath_AfterDeleteRollsBack(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("TxRepository：afterDelete 报错整事务回滚，行仍在库中", func(t *testing.T) {
+		db := setupServiceTestDB(t)
+		repo := NewGormRepository[testUser, int64](db)
+		seed := &testUser{Name: "keep-alive", Email: "keep@t.com", Age: 18}
+		if err := repo.Create(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+
+		afterErr := errors.New("after delete failed")
+		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
+			SetAfterDelete(func(_ context.Context, _ int64) error {
+				return afterErr
+			})
+
+		if err := svc.Delete(ctx, seed.ID); !errors.Is(err, afterErr) {
+			t.Fatalf("Delete err = %v, want %v", err, afterErr)
+		}
+
+		got, err := repo.GetByID(ctx, seed.ID)
+		if err != nil {
+			t.Fatalf("afterDelete 报错后行必须仍在库中（事务回滚），GetByID err = %v", err)
+		}
+		if got.Name != "keep-alive" {
+			t.Errorf("Name = %q, want keep-alive", got.Name)
+		}
+	})
+
+	t.Run("非 TxRepository：保持原无事务回退行为", func(t *testing.T) {
+		db := setupServiceTestDB(t)
+		repo := NewGormRepository[testUser, int64](db)
+		seed := &testUser{Name: "no-tx-del", Email: "notx@t.com", Age: 18}
+		if err := repo.Create(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+
+		afterErr := errors.New("after delete no-tx failed")
+		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](nonTxRepoWrapper{inner: repo}).
+			SetAfterDelete(func(_ context.Context, _ int64) error {
+				return afterErr
+			})
+
+		if err := svc.Delete(ctx, seed.ID); !errors.Is(err, afterErr) {
+			t.Fatalf("Delete err = %v, want %v", err, afterErr)
+		}
+
+		if _, err := repo.GetByID(ctx, seed.ID); !errors.Is(err, crud.ErrNotFound) {
+			t.Fatalf("非 TxRepository 回退路径删除已提交，want ErrNotFound, got %v", err)
+		}
+	})
+}
+
+// TestBaseService_Update_TxHooks_SameTxVisibilityAndRollback 钉子测试（#344）：
+// 验证 SetBeforeUpdateTx / SetAfterUpdateTx 拿到绑定同一事务的 txRepo：
+//   - SetAfterUpdateTx 经 txRepo.GetByID 读到刚更新的新值；
+//   - 经 txRepo.UpdateFields / Create 写同行与他行不阻塞；
+//   - 钩子返回错误时，原更新与钩子内经 txRepo 所做写入一并回滚。
+func TestBaseService_Update_TxHooks_SameTxVisibilityAndRollback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SetAfterUpdateTx 读到新值、写同行不阻塞且提交落库", func(t *testing.T) {
+		db := setupServiceTestDB(t)
+		repo := NewGormRepository[testUser, int64](db)
+		seed := &testUser{Name: "before", Email: "orig@t.com", Age: 10}
+		if err := repo.Create(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+
+		var observedName string
+		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
+			SetUpdateEntity(func(e *testUser, r *userUpdateReq) {
+				e.Name = r.Name
+			}).
+			SetAfterUpdateTx(func(ctx context.Context, entity *testUser, txRepo crud.Repository[testUser, int64]) error {
+				inTx, err := txRepo.GetByID(ctx, entity.ID)
+				if err != nil {
+					return err
+				}
+				observedName = inTx.Name
+				// 写同行不阻塞
+				if _, err := txRepo.UpdateFields(ctx, entity.ID, map[string]any{"email": "hook@t.com"}); err != nil {
+					return err
+				}
+				// 写他行同事务提交
+				return txRepo.Create(ctx, &testUser{Name: "audit-commit", Email: "a@t.com", Age: 1})
+			})
+
+		if _, err := svc.Update(ctx, seed.ID, &userUpdateReq{Name: "after"}); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		if observedName != "after" {
+			t.Errorf("SetAfterUpdateTx 经 txRepo.GetByID 应读到新值 after, got %q", observedName)
+		}
+		got, err := repo.GetByID(ctx, seed.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Name != "after" || got.Email != "hook@t.com" {
+			t.Errorf("expected name=after email=hook@t.com, got %+v", got)
+		}
+		exists, err := repo.Exists(ctx, crud.NewQuery().Where("name", "=", "audit-commit"))
+		if err != nil || !exists {
+			t.Errorf("同事务写入的派生行应已提交，exists=%v err=%v", exists, err)
+		}
+	})
+
+	t.Run("SetAfterUpdateTx 报错：原更新与钩子内 txRepo 写入一起回滚", func(t *testing.T) {
+		db := setupServiceTestDB(t)
+		repo := NewGormRepository[testUser, int64](db)
+		seed := &testUser{Name: "before", Email: "orig@t.com", Age: 10}
+		if err := repo.Create(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+
+		hookErr := errors.New("after update tx failed")
+		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
+			SetUpdateEntity(func(e *testUser, r *userUpdateReq) {
+				e.Name = r.Name
+			}).
+			SetAfterUpdateTx(func(ctx context.Context, entity *testUser, txRepo crud.Repository[testUser, int64]) error {
+				inTx, err := txRepo.GetByID(ctx, entity.ID)
+				if err != nil {
+					return err
+				}
+				if inTx.Name != "should-rollback" {
+					return fmt.Errorf("expected in-tx Name=should-rollback, got %q", inTx.Name)
+				}
+				if _, err := txRepo.UpdateFields(ctx, entity.ID, map[string]any{"email": "dirty@t.com"}); err != nil {
+					return err
+				}
+				if err := txRepo.Create(ctx, &testUser{Name: "audit-rollback", Email: "r@t.com", Age: 1}); err != nil {
+					return err
+				}
+				return hookErr
+			})
+
+		if _, err := svc.Update(ctx, seed.ID, &userUpdateReq{Name: "should-rollback"}); !errors.Is(err, hookErr) {
+			t.Fatalf("Update err = %v, want %v", err, hookErr)
+		}
+
+		got, err := repo.GetByID(ctx, seed.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Name != "before" || got.Email != "orig@t.com" {
+			t.Errorf("回滚后原行必须保持 before/orig@t.com, got %+v", got)
+		}
+		exists, err := repo.Exists(ctx, crud.NewQuery().Where("name", "=", "audit-rollback"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Error("钩子内经 txRepo 写入的他行必须随事务一并回滚")
+		}
+	})
+
+	t.Run("SetBeforeUpdateTx 收到同一事务 txRepo 且后续报错一并回滚", func(t *testing.T) {
+		db := setupServiceTestDB(t)
+		repo := NewGormRepository[testUser, int64](db)
+		seed := &testUser{Name: "before", Email: "orig@t.com", Age: 10}
+		if err := repo.Create(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+
+		abortErr := errors.New("abort after beforeUpdateTx write")
+		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
+			SetUpdateEntity(func(e *testUser, r *userUpdateReq) {
+				e.Name = r.Name
+			}).
+			SetBeforeUpdateTx(func(ctx context.Context, id int64, _ *userUpdateReq, _ *testUser, txRepo crud.Repository[testUser, int64]) error {
+				if _, err := txRepo.GetByID(ctx, id); err != nil {
+					return err
+				}
+				return txRepo.Create(ctx, &testUser{Name: "before-upd-sibling", Email: "bu@t.com", Age: 2})
+			}).
+			SetAfterUpdateTx(func(_ context.Context, _ *testUser, _ crud.Repository[testUser, int64]) error {
+				return abortErr
+			})
+
+		if _, err := svc.Update(ctx, seed.ID, &userUpdateReq{Name: "mutated"}); !errors.Is(err, abortErr) {
+			t.Fatalf("Update err = %v, want %v", err, abortErr)
+		}
+
+		got, err := repo.GetByID(ctx, seed.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Name != "before" {
+			t.Errorf("原行应保持 before, got %q", got.Name)
+		}
+		exists, err := repo.Exists(ctx, crud.NewQuery().Where("name", "=", "before-upd-sibling"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Error("SetBeforeUpdateTx 经 txRepo 写入的行应随整事务回滚")
+		}
+	})
+}
+
+// TestBaseService_Delete_TxHooks_SameTxVisibilityAndRollback 钉子测试（#344）：
+// 验证 SetBeforeDeleteTx / SetAfterDeleteTx 拿到绑定同一事务的 txRepo：
+//   - SetAfterDeleteTx 经 txRepo.GetByID 观测到行已删除（ErrNotFound）；
+//   - SetAfterDeleteTx 报错时，删除与钩子内经 txRepo 所做写入一并回滚、行恢复存在；
+//   - SetBeforeDeleteTx 经 txRepo 所做写入在后续失败时随事务一并回滚。
+func TestBaseService_Delete_TxHooks_SameTxVisibilityAndRollback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SetAfterDeleteTx 看到已删且报错时整体回滚恢复", func(t *testing.T) {
+		db := setupServiceTestDB(t)
+		repo := NewGormRepository[testUser, int64](db)
+		seed := &testUser{Name: "del-target", Email: "del@t.com", Age: 20}
+		if err := repo.Create(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+
+		hookErr := errors.New("after delete tx failed")
+		var sawDeleted bool
+		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
+			SetAfterDeleteTx(func(ctx context.Context, id int64, txRepo crud.Repository[testUser, int64]) error {
+				_, err := txRepo.GetByID(ctx, id)
+				sawDeleted = errors.Is(err, crud.ErrNotFound)
+				if createErr := txRepo.Create(ctx, &testUser{Name: "del-audit-rollback", Email: "da@t.com", Age: 1}); createErr != nil {
+					return createErr
+				}
+				return hookErr
+			})
+
+		if err := svc.Delete(ctx, seed.ID); !errors.Is(err, hookErr) {
+			t.Fatalf("Delete err = %v, want %v", err, hookErr)
+		}
+		if !sawDeleted {
+			t.Error("SetAfterDeleteTx 内经 txRepo.GetByID 应观测到目标行已删除（ErrNotFound）")
+		}
+		got, err := repo.GetByID(ctx, seed.ID)
+		if err != nil {
+			t.Fatalf("SetAfterDeleteTx 报错后目标行应回滚恢复，got err=%v", err)
+		}
+		if got.Name != "del-target" {
+			t.Errorf("restored Name = %q, want del-target", got.Name)
+		}
+		exists, err := repo.Exists(ctx, crud.NewQuery().Where("name", "=", "del-audit-rollback"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Error("SetAfterDeleteTx 经 txRepo 写入的审计行应随事务一并回滚")
+		}
+	})
+
+	t.Run("SetBeforeDeleteTx / SetAfterDeleteTx 正常提交", func(t *testing.T) {
+		db := setupServiceTestDB(t)
+		repo := NewGormRepository[testUser, int64](db)
+		seed := &testUser{Name: "del-ok", Email: "ok@t.com", Age: 20}
+		if err := repo.Create(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+
+		var sawBefore, sawAfterDeleted bool
+		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
+			SetBeforeDeleteTx(func(ctx context.Context, id int64, txRepo crud.Repository[testUser, int64]) error {
+				row, err := txRepo.GetByID(ctx, id)
+				if err != nil {
+					return err
+				}
+				sawBefore = row.Name == "del-ok"
+				return txRepo.Create(ctx, &testUser{Name: "before-del-audit", Email: "bda@t.com", Age: 1})
+			}).
+			SetAfterDeleteTx(func(ctx context.Context, id int64, txRepo crud.Repository[testUser, int64]) error {
+				_, err := txRepo.GetByID(ctx, id)
+				sawAfterDeleted = errors.Is(err, crud.ErrNotFound)
+				return txRepo.Create(ctx, &testUser{Name: "after-del-audit", Email: "ada@t.com", Age: 1})
+			})
+
+		if err := svc.Delete(ctx, seed.ID); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if !sawBefore || !sawAfterDeleted {
+			t.Errorf("sawBefore=%v sawAfterDeleted=%v, want true/true", sawBefore, sawAfterDeleted)
+		}
+		if _, err := repo.GetByID(ctx, seed.ID); !errors.Is(err, crud.ErrNotFound) {
+			t.Errorf("目标行应已删除，got err=%v", err)
+		}
+		for _, name := range []string{"before-del-audit", "after-del-audit"} {
+			exists, err := repo.Exists(ctx, crud.NewQuery().Where("name", "=", name))
+			if err != nil || !exists {
+				t.Errorf("同事务写入的 %q 应已提交，exists=%v err=%v", name, exists, err)
+			}
+		}
+	})
+
+	t.Run("SetBeforeDeleteTx 写入后报错：整事务回滚", func(t *testing.T) {
+		db := setupServiceTestDB(t)
+		repo := NewGormRepository[testUser, int64](db)
+		seed := &testUser{Name: "del-abort", Email: "ab@t.com", Age: 20}
+		if err := repo.Create(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+
+		beforeErr := errors.New("before delete tx abort")
+		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
+			SetBeforeDeleteTx(func(ctx context.Context, _ int64, txRepo crud.Repository[testUser, int64]) error {
+				if err := txRepo.Create(ctx, &testUser{Name: "before-del-rollback", Email: "bdr@t.com", Age: 1}); err != nil {
+					return err
+				}
+				return beforeErr
+			})
+
+		if err := svc.Delete(ctx, seed.ID); !errors.Is(err, beforeErr) {
+			t.Fatalf("Delete err = %v, want %v", err, beforeErr)
+		}
+		if _, err := repo.GetByID(ctx, seed.ID); err != nil {
+			t.Fatalf("目标行应未被删除，got err=%v", err)
+		}
+		exists, err := repo.Exists(ctx, crud.NewQuery().Where("name", "=", "before-del-rollback"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			t.Error("SetBeforeDeleteTx 写入的行必须随事务回滚")
+		}
+	})
+}
