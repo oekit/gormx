@@ -19,6 +19,8 @@
 //     静默失效，必须拒绝半注册状态启动；
 //   - Raw/Exec 裸 SQL 不经过回调：裸 SQL 站点的租户条件须手工拼（与
 //     scoper 相同的治理口径声明）。
+//
+// 生命周期: Experimental
 package tenant
 
 import (

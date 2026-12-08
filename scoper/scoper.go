@@ -26,6 +26,7 @@
 // column 空 / match nil，#195）时：SQL 面注入恒假 1=0、内存面恒 false——
 // 可见性规则缺失时宁可全不可见，绝不无过滤放行（与 crud 包 Query 的
 // fail-closed 同一纪律）。
+// 生命周期: Experimental
 package scoper
 
 import (

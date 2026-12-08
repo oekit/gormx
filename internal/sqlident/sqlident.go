@@ -9,6 +9,7 @@
 // （表限定名 t.col）。字段/列名与操作符一样会直接拼入 SQL 片段（GORM Order/
 // Select 即裸拼），白名单外的形态（逗号多列/括号表达式/子查询/引号）必须
 // 被拒绝，绝不放行——「最可能从 config/query 参数流入 SQL 的值」都要过这道门。
+// 生命周期: Experimental
 package sqlident
 
 import "regexp"

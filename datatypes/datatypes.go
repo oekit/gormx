@@ -29,6 +29,8 @@
 //	ch.Tags = []string{"a", "b"} // 直接赋底层类型
 //	db.Create(&ch)
 //	// 读回：ch.Tags 已是 []string{"a","b"}；列类型零 API 面包参与
+//
+// 生命周期: Experimental
 package datatypes
 
 import (
