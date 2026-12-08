@@ -20,9 +20,12 @@ go get github.com/oekit/gormx@v0.17.0
 
 | 包 | import 路径 | 做什么 |
 |---|---|---|
-| `gormx`（模块根包） | `github.com/oekit/gormx` | `Open`（函数选项连接池）、`OpenMySQL`、`Paginate`（单查询分页）、`InTransactionContext`、`FilterBuilder`、`IntSoftDelete`（整型逻辑删除 0=未删 1=已删，DELETE→UPDATE 重写） |
-| `crud` | `github.com/oekit/gormx/crud` | 框架无关 CRUD Service：泛型 `NewBaseService[T, ID, CreateReq, UpdateReq]`（ID=实体主键类型，int64/string 文本主键/UUID 均可）；repo 实现 `TxRepository` 时 Update 自动「事务 + FOR UPDATE 行锁」消除丢更新，afterUpdate 钩子失败整体回滚 |
-| `gormrepo` | `github.com/oekit/gormx/gormrepo` | `NewGormRepository[T, ID](db, opts...)` 仓储实现（可选查询装饰器：行级 scope 自动注入，含按 ID 路径） |
+| `gormx`（模块根包） | `github.com/oekit/gormx` | `Open`（函数选项连接池）、`OpenMySQL`、`Paginate`（单查询分页）、`InTransactionContext`、`FilterBuilder`、`IntSoftDelete`（整型逻辑删除 0=未删 1=已删，DELETE→UPDATE 重写；#346 唯一键共存警示：软删行物理留存仍占普通唯一键，「删除后同唯一值重建」会撞唯一约束冲突（MySQL 1062 / PG 23505）且因查询自动过滤 deleted=0 而难察觉——PG/SQLite 经 `UniqueAliveIndexSQL` 生成仅约束未删行的部分唯一索引 DDL（`WHERE deleted = 0`），MySQL 用虚拟生成列（`alive_flag` = `CASE WHEN deleted = 0 THEN 1 ELSE NULL END` VIRTUAL）+ 普通唯一索引方案） |
+| `crud` | `github.com/oekit/gormx/crud` | 框架无关 CRUD Service：泛型 `NewBaseService[T, ID, CreateReq, UpdateReq]`（ID=实体主键类型，int64/string 文本主键/UUID 均可）；repo 实现 `TxRepository` 时 Update 自动「事务 + FOR UPDATE 行锁」消除丢更新，afterUpdate 钩子失败整体回滚；#343 起 Delete 同样接入 `TxRepository` 事务对称回滚（beforeDelete/afterDelete 与删除同事务，任一失败整体回滚）；#344 事务感知钩子四件套 `SetBeforeUpdateTx`/`SetAfterUpdateTx`/`SetBeforeDeleteTx`/`SetAfterDeleteTx`（fn 拿绑定当前事务的 txRepo，随主事务提交/回滚）——⚠️ 旧钩子在事务路径下禁止事务外 DB I/O（读得旧值、写同行自阻塞、写他行不随主事务回滚），事务内 DB I/O 一律改用 Tx 钩子 |
+| `gormrepo` | `github.com/oekit/gormx/gormrepo` | `NewGormRepository[T, ID](db, opts...)` 仓储实现（可选查询装饰器：行级 scope 自动注入，含按 ID 路径）；#345 起 `BatchCreate` 显式包裹事务——`SkipDefaultTransaction: true` 下整批插入同样原子回滚、不再部分提交（空切片直接返回 nil，不开空事务） |
+| `tenant` | `github.com/oekit/gormx/tenant` | 多租户强制谓词注入（#225，与 scoper 互补）：`Register` 挂上 GORM 回调后，`tenant_id = tenant.FromContext(ctx)` 谓词无条件进每个 Query/Update/Delete（新查询漏挂从「安全事故」变「不可能」）；无租户声明 fail-closed 归 Default 桶、`WithoutScope` 显式逃生门、软删除谓词同事注入、Create 回填 tenant_id、注册 fail-loud |
+| `scoper` | `github.com/oekit/gormx/scoper` | 行级可见性规则单源插件（#102 起）：调用侧逐查询显式 Scopes 的行级可见面，与 tenant 的存储层强制注入互补 |
+| `datatypes` | `github.com/oekit/gormx/datatypes` | 泛型 JSON 列类型 `JSONSlice[T]`/`JSONMap[K,V]`（Scan/Value + 方言 DDL，#80 起） |
 | `migrate` | `github.com/oekit/gormx/migrate` | 「裸 SQL 脚本 + 单层平铺清单」建表/升级执行器：`RunContext(ctx, d, Options{Target, Install, Upgrade, FS, Root})` 按 Target 选目录全量执行（脚本自带幂等；ctx 贯穿语句执行与咨询锁拿锁，#177）；`SplitStatements`（注释剥离 + 引号内分号不切分）；`IsIgnorableError` 幂等错误白名单；多列 `ALTER TABLE ... ADD a, ADD b` 失败自动拆单列逐条执行 |
 
 ## 快速使用
