@@ -35,4 +35,11 @@
 // 默认使用内置 Logger，支持：
 //   - 慢查询阈值：默认 200ms
 //   - 日志级别：默认 Info
+//
+// # 整型软删与业务唯一键共存（gormx#346）
+//
+// [IntSoftDelete] 将 DELETE 改写为 UPDATE deleted = 1，软删行仍物理存在并占用
+// 普通 UNIQUE 索引，导致「删后重建同唯一键」触发唯一约束冲突。PostgreSQL /
+// SQLite 请使用部分唯一索引（可经 [UniqueAliveIndexSQL] 生成 DDL），MySQL 请使用
+// 虚拟生成列 + 普通唯一索引或时间戳软删联合唯一键——详见 [IntSoftDelete] 文档。
 package gormx

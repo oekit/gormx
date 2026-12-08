@@ -1,7 +1,9 @@
 package gormx
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 
 	bizerrors "github.com/oekit/pkg/errors"
 	"gorm.io/gorm"
@@ -13,6 +15,31 @@ import (
 //
 // 与 gorm.DeletedAt（时间戳列）的区别：列类型是整型而非时间戳，
 // 零值 0 表示未删 ⇒ 零值实体不会被误判为已删。
+//
+// # 唯一键共存警示（gormx#346）
+//
+// IntSoftDelete 将 DELETE 改写为 UPDATE deleted = 1，软删行物理上仍留在表中，
+// 会继续占用表上的普通 UNIQUE 索引/约束。若实体同时带有业务唯一键（如 email、
+// code、union_id 等），「删除后使用相同唯一值重建」将触发数据库唯一约束冲突
+// （MySQL 1062 / PostgreSQL 23505 / SQLite UNIQUE constraint → crud.ErrDuplicateKey），
+// 且由于正常查询自动过滤 deleted = 0，调用方往往难以察觉是被已删行挡住。
+//
+// 各方言正确建模方式：
+//
+//   - PostgreSQL / SQLite（推荐）：使用部分唯一索引（Partial Unique Index）仅约束未删除行，
+//     可直接经 [UniqueAliveIndexSQL] 生成迁移 DDL：
+//
+//     CREATE UNIQUE INDEX IF NOT EXISTS "idx_users_email_alive" ON "users" ("email") WHERE "deleted" = 0
+//
+//   - MySQL（不支持 WHERE 部分唯一索引）：
+//     1) 推荐（MySQL 5.7+ / 8.0+）：利用 UNIQUE 索引忽略 NULL 的特性，新增虚拟生成列与业务列组成唯一索引：
+//
+//     ALTER TABLE users
+//     ADD COLUMN alive_flag TINYINT GENERATED ALWAYS AS (CASE WHEN deleted = 0 THEN 1 ELSE NULL END) VIRTUAL,
+//     ADD UNIQUE INDEX idx_users_email_alive (email, alive_flag);
+//
+//     2) 备选：改用时间戳/主键混淆式软删（未删存 0、已删写入 Unix 时间戳或主键 ID）配合联合唯一键
+//     (biz_key, deleted_at)——注意该方案与 IntSoftDelete 固定写 1 的语义不同，需选用对应软删实现。
 //
 // 来源：kuboard-go/pkg/db/softdelete.go 的已验证实现上移（matrix 决策 U1）。
 type IntSoftDelete int
@@ -148,4 +175,110 @@ func (c intSoftDeleteDeleteClause) ModifyStatement(stmt *gorm.Statement) {
 		stmt.AddClauseIfNotExists(gclause.Update{})
 		stmt.Build(stmt.DB.Callback().Update().Clauses...)
 	}
+}
+
+// UniqueAliveIndexSQL 生成适用于 [IntSoftDelete] 的「仅约束未删除行」部分唯一索引
+// DDL（gormx#346），用于避免软删行（deleted = 1）继续占用业务唯一键导致删后重建
+// 撞 crud.ErrDuplicateKey。
+//
+// 方言支持（对齐 GORM Dialector.Name()）：
+//   - "postgres" / "sqlite"：生成标准部分唯一索引 DDL
+//     CREATE UNIQUE INDEX IF NOT EXISTS "<indexName>" ON "<tableName>" ("col1", ...) WHERE "<deletedCol>" = 0
+//   - "mysql"：显式返回错误——MySQL 不支持带 WHERE 的部分唯一索引，请改用生成列
+//     （GENERATED ALWAYS AS ... VIRTUAL）+ 普通唯一索引，或改用时间戳软删联合唯一键
+//     （详见 [IntSoftDelete] 文档）。
+//
+// 参数校验（fail-closed，防 SQL 注入）：
+//   - indexName、deletedCol 与 cols 中各列均须为简单 SQL 标识符
+//     （^[A-Za-z_][A-Za-z0-9_]*$）；
+//   - tableName 支持简单表名（users）或单层 schema 限定名（public.users），
+//     每段均须满足上述标识符白名单；
+//   - deletedCol 为空串时默认使用 "deleted"；
+//   - cols 至少包含 1 列且不得重复（大小写不敏感）。
+func UniqueAliveIndexSQL(dialect, indexName, tableName, deletedCol string, cols ...string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(dialect)) {
+	case "postgres", "sqlite":
+	case "mysql":
+		return "", fmt.Errorf("gormx: UniqueAliveIndexSQL 不支持 mysql 方言（MySQL 不支持带 WHERE 的部分唯一索引；请改用生成列 VIRTUAL/STORED + 普通唯一索引，详见 IntSoftDelete 文档）")
+	default:
+		return "", fmt.Errorf("gormx: UniqueAliveIndexSQL 不支持的方言 %q（仅支持 postgres / sqlite）", dialect)
+	}
+
+	if !isSimpleSQLIdent(indexName) {
+		return "", fmt.Errorf("gormx: UniqueAliveIndexSQL 非法索引名 %q（须匹配 ^[A-Za-z_][A-Za-z0-9_]*$）", indexName)
+	}
+	quotedTable, err := quoteQualifiedSQLTable(tableName)
+	if err != nil {
+		return "", err
+	}
+	if deletedCol == "" {
+		deletedCol = "deleted"
+	}
+	if !isSimpleSQLIdent(deletedCol) {
+		return "", fmt.Errorf("gormx: UniqueAliveIndexSQL 非法软删列名 %q（须匹配 ^[A-Za-z_][A-Za-z0-9_]*$）", deletedCol)
+	}
+	if len(cols) == 0 {
+		return "", fmt.Errorf("gormx: UniqueAliveIndexSQL 至少需要指定 1 个唯一索引列")
+	}
+
+	quotedCols := make([]string, len(cols))
+	seen := make(map[string]struct{}, len(cols))
+	for i, col := range cols {
+		if !isSimpleSQLIdent(col) {
+			return "", fmt.Errorf("gormx: UniqueAliveIndexSQL 非法列名 %q（须匹配 ^[A-Za-z_][A-Za-z0-9_]*$）", col)
+		}
+		lower := strings.ToLower(col)
+		if _, dup := seen[lower]; dup {
+			return "", fmt.Errorf("gormx: UniqueAliveIndexSQL 存在重复列名 %q", col)
+		}
+		seen[lower] = struct{}{}
+		quotedCols[i] = `"` + col + `"`
+	}
+
+	return fmt.Sprintf(
+		`CREATE UNIQUE INDEX IF NOT EXISTS %q ON %s (%s) WHERE %q = %d`,
+		indexName,
+		quotedTable,
+		strings.Join(quotedCols, ", "),
+		deletedCol,
+		int(IntSoftDeleteAlive),
+	), nil
+}
+
+// isSimpleSQLIdent 校验 s 是否为纯简单 SQL 标识符（^[A-Za-z_][A-Za-z0-9_]*$），
+// 比 internal/sqlident.Match 更严格（禁止 "." 防止把限定名或伪造路径塞入列名/索引名）。
+func isSimpleSQLIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		isLetter := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+		isDigit := b >= '0' && b <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+			continue
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+// quoteQualifiedSQLTable 校验并双引号引用表名（支持 table 或 schema.table 两形态）。
+func quoteQualifiedSQLTable(tableName string) (string, error) {
+	parts := strings.Split(tableName, ".")
+	if len(parts) < 1 || len(parts) > 2 {
+		return "", fmt.Errorf("gormx: UniqueAliveIndexSQL 非法表名 %q（仅支持 table 或 schema.table）", tableName)
+	}
+	for i, p := range parts {
+		if !isSimpleSQLIdent(p) {
+			return "", fmt.Errorf("gormx: UniqueAliveIndexSQL 非法表名 %q（每段须匹配 ^[A-Za-z_][A-Za-z0-9_]*$）", tableName)
+		}
+		parts[i] = `"` + p + `"`
+	}
+	return strings.Join(parts, "."), nil
 }

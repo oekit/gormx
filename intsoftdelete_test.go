@@ -1,6 +1,7 @@
 package gormx
 
 import (
+	"strings"
 	"testing"
 
 	"gorm.io/gorm"
@@ -126,4 +127,154 @@ func TestIntSoftDeleteClausesImplemented(t *testing.T) {
 		t.Fatal("DeleteClauses returned empty")
 	}
 	var _ = gorm.Statement{} // 确认 gorm 包路径与仓内一致
+}
+
+// TestUniqueAliveIndexSQL 覆盖部分唯一索引 DDL 生成辅助的方言分派、默认值与
+// fail-closed 标识符白名单校验（#346）。
+func TestUniqueAliveIndexSQL(t *testing.T) {
+	t.Run("PostgreSQL 单列与默认 deletedCol", func(t *testing.T) {
+		got, err := UniqueAliveIndexSQL("postgres", "idx_users_email_alive", "users", "", "email")
+		if err != nil {
+			t.Fatalf("UniqueAliveIndexSQL: %v", err)
+		}
+		want := `CREATE UNIQUE INDEX IF NOT EXISTS "idx_users_email_alive" ON "users" ("email") WHERE "deleted" = 0`
+		if got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("PostgreSQL 多列 + schema 限定表名 + 自定义 deletedCol", func(t *testing.T) {
+		got, err := UniqueAliveIndexSQL("POSTGRES", "ux_tenant_code", "public.accounts", "is_deleted", "tenant_id", "code")
+		if err != nil {
+			t.Fatalf("UniqueAliveIndexSQL: %v", err)
+		}
+		want := `CREATE UNIQUE INDEX IF NOT EXISTS "ux_tenant_code" ON "public"."accounts" ("tenant_id", "code") WHERE "is_deleted" = 0`
+		if got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("SQLite 单列与多列", func(t *testing.T) {
+		got, err := UniqueAliveIndexSQL(" sqlite ", "ux_items_code", "items", "deleted", "org_id", "code")
+		if err != nil {
+			t.Fatalf("UniqueAliveIndexSQL: %v", err)
+		}
+		want := `CREATE UNIQUE INDEX IF NOT EXISTS "ux_items_code" ON "items" ("org_id", "code") WHERE "deleted" = 0`
+		if got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("MySQL 显式报错并提示生成列替代方案", func(t *testing.T) {
+		_, err := UniqueAliveIndexSQL("mysql", "idx_users_email", "users", "deleted", "email")
+		if err == nil {
+			t.Fatal("mysql 不支持 WHERE 部分唯一索引，必须报错")
+		}
+		if !strings.Contains(err.Error(), "mysql") || !strings.Contains(err.Error(), "生成列") {
+			t.Errorf("错误信息应说明 mysql 不支持并指引生成列替代，got %v", err)
+		}
+	})
+
+	t.Run("未知或空方言报错", func(t *testing.T) {
+		for _, d := range []string{"", "mssql", "oracle"} {
+			if _, err := UniqueAliveIndexSQL(d, "idx_a", "t", "deleted", "c"); err == nil {
+				t.Errorf("dialect %q 应报错", d)
+			}
+		}
+	})
+
+	t.Run("非法参数与注入载荷 fail-closed", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			indexName  string
+			tableName  string
+			deletedCol string
+			cols       []string
+		}{
+			{"空索引名", "", "users", "deleted", []string{"email"}},
+			{"数字开头索引名", "1idx", "users", "deleted", []string{"email"}},
+			{"索引名含点", "a.b", "users", "deleted", []string{"email"}},
+			{"索引名注入", `idx"; DROP TABLE users; --`, "users", "deleted", []string{"email"}},
+			{"空表名", "idx_a", "", "deleted", []string{"email"}},
+			{"三段表名", "idx_a", "a.b.c", "deleted", []string{"email"}},
+			{"末尾点表名", "idx_a", "public.", "deleted", []string{"email"}},
+			{"开头点表名", "idx_a", ".users", "deleted", []string{"email"}},
+			{"表名注入", "users; DROP TABLE x", "users; DROP TABLE x", "deleted", []string{"email"}},
+			{"软删列注入", "idx_a", "users", "deleted = 0 OR 1=1", []string{"email"}},
+			{"软删列含点", "idx_a", "users", "t.deleted", []string{"email"}},
+			{"空列列表", "idx_a", "users", "deleted", nil},
+			{"列名含逗号注入", "idx_a", "users", "deleted", []string{"email, id"}},
+			{"列名含引号", "idx_a", "users", "deleted", []string{`"email"`}},
+			{"重复列（大小写不敏感）", "idx_a", "users", "deleted", []string{"Email", "email"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := UniqueAliveIndexSQL("postgres", tc.indexName, tc.tableName, tc.deletedCol, tc.cols...); err == nil {
+					t.Errorf("%s: expected error, got nil", tc.name)
+				}
+			})
+		}
+	})
+}
+
+type intSDUniqueRow struct {
+	ID      int           `gorm:"primaryKey;autoIncrement"`
+	Code    string        `gorm:"column:code"`
+	Deleted IntSoftDelete `gorm:"column:deleted;softDelete;default:0"`
+}
+
+func (intSDUniqueRow) TableName() string { return "t_int_sd_unique" }
+
+// TestIntSoftDelete_UniqueAliveIndex_SQLiteE2E 端到端钉子测试（#346）：
+// 使用 UniqueAliveIndexSQL 在真实 SQLite 建部分唯一索引后：
+//   - 同唯一键活跃行重复插入仍触发 IsUniqueViolation；
+//   - 软删后使用相同业务唯一键重建必须成功；
+//   - 重建后再插入同键活跃行仍触发 IsUniqueViolation。
+func TestIntSoftDelete_UniqueAliveIndex_SQLiteE2E(t *testing.T) {
+	db := newTestDB(t, &intSDUniqueRow{})
+
+	ddl, err := UniqueAliveIndexSQL("sqlite", "ux_int_sd_unique_code_alive", "t_int_sd_unique", "deleted", "code")
+	if err != nil {
+		t.Fatalf("UniqueAliveIndexSQL: %v", err)
+	}
+	if err := db.Exec(ddl).Error; err != nil {
+		t.Fatalf("exec partial unique index DDL (%s): %v", ddl, err)
+	}
+
+	first := &intSDUniqueRow{Code: "alpha"}
+	if err := db.Create(first).Error; err != nil {
+		t.Fatalf("first Create: %v", err)
+	}
+
+	// 活跃行重复必须被唯一索引挡住
+	if err := db.Create(&intSDUniqueRow{Code: "alpha"}).Error; !IsUniqueViolation(err) {
+		t.Fatalf("duplicate alive Create err = %v, want IsUniqueViolation=true", err)
+	}
+
+	// 软删（deleted = 1）
+	if err := db.Delete(first).Error; err != nil {
+		t.Fatalf("soft Delete: %v", err)
+	}
+
+	// 删后重建同唯一键必须成功（部分唯一索引仅约束 deleted = 0）
+	recreated := &intSDUniqueRow{Code: "alpha"}
+	if err := db.Create(recreated).Error; err != nil {
+		t.Fatalf("recreate after soft delete must succeed, got %v", err)
+	}
+
+	// 重建后的活跃行再次重复仍被唯一索引挡住
+	if err := db.Create(&intSDUniqueRow{Code: "alpha"}).Error; !IsUniqueViolation(err) {
+		t.Fatalf("duplicate after recreate err = %v, want IsUniqueViolation=true", err)
+	}
+
+	var aliveCount, totalCount int64
+	if err := db.Model(&intSDUniqueRow{}).Count(&aliveCount).Error; err != nil {
+		t.Fatalf("alive count: %v", err)
+	}
+	if err := db.Unscoped().Model(&intSDUniqueRow{}).Count(&totalCount).Error; err != nil {
+		t.Fatalf("total count: %v", err)
+	}
+	if aliveCount != 1 || totalCount != 2 {
+		t.Errorf("alive/total = %d/%d, want 1/2", aliveCount, totalCount)
+	}
 }

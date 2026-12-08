@@ -68,7 +68,10 @@ type Writer[T any, ID comparable] interface {
 
 // TxRepository 是支持事务的仓储可选能力。
 // BaseService.Update 通过类型断言探测该接口：支持时用"事务 + FOR UPDATE
-// 行锁读"消除并发 Update 的丢更新（lost update）；不支持时维持原语义。
+// 行锁读"消除并发 Update 的丢更新（lost update）；BaseService.Delete 同样
+// 探测该接口（gormx#343）：支持时将 beforeDelete → Delete → afterDelete
+// 整条管线包入同一事务，钩子失败整体回滚。仓储不支持该接口时，Update 与
+// Delete 均回退为无事务原语义。
 // 事务的具体形态（数据库连接、锁语法）由实现方持有，接口层不暴露。
 type TxRepository[T any, ID comparable] interface {
 	Repository[T, ID]

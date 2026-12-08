@@ -856,3 +856,52 @@ func TestGormRepository_Update_ZeroPrimaryKey_FailFast(t *testing.T) {
 		t.Fatalf("non-zero PK update rows = %d, want 1", rows)
 	}
 }
+
+// TestGormRepository_BatchCreate_SkipDefaultTx_AtomicRollback 钉子测试（#345）：
+// 在 SkipDefaultTransaction: true 下跨多批次批量插入，第 2 批次触发唯一键冲突时
+// 必须整批回滚（库内 0 行落库）并映射为 crud.ErrDuplicateKey，不再出现第 1 批次
+// 已独立提交的部分落库边界。同时覆盖空切片提前返回 nil。
+func TestGormRepository_BatchCreate_SkipDefaultTx_AtomicRollback(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		SkipDefaultTransaction: true,
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if migErr := db.AutoMigrate(&uniqueEmailUser{}); migErr != nil {
+		t.Fatalf("migrate: %v", migErr)
+	}
+	repo := NewGormRepository[uniqueEmailUser, int64](db)
+	ctx := context.Background()
+
+	// 空切片直接返回 nil，不报错
+	if nilErr := repo.BatchCreate(ctx, nil, 2); nilErr != nil {
+		t.Fatalf("BatchCreate(nil): %v", nilErr)
+	}
+	if emptyErr := repo.BatchCreate(ctx, []*uniqueEmailUser{}, 2); emptyErr != nil {
+		t.Fatalf("BatchCreate(empty): %v", emptyErr)
+	}
+
+	// batchSize=2，共 4 条：第 1 批 (e1, e2) 合法，第 2 批第 3 条与第 1 条 email 冲突
+	entities := []*uniqueEmailUser{
+		{Email: "e1@example.com", Name: "u1"},
+		{Email: "e2@example.com", Name: "u2"},
+		{Email: "e1@example.com", Name: "u3-dup"},
+		{Email: "e4@example.com", Name: "u4"},
+	}
+	err = repo.BatchCreate(ctx, entities, 2)
+	if err == nil {
+		t.Fatal("BatchCreate 唯一键冲突必须报错")
+	}
+	if !errors.Is(err, crud.ErrDuplicateKey) {
+		t.Fatalf("BatchCreate err = %v, want errors.Is crud.ErrDuplicateKey", err)
+	}
+
+	var count int64
+	if err := db.Model(&uniqueEmailUser{}).Count(&count).Error; err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("SkipDefaultTransaction=true 下中途批次失败必须整批回滚（0 行落库），got %d rows persisted", count)
+	}
+}
