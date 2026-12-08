@@ -61,4 +61,5 @@
 // SetBeforeDeleteTx / SetAfterDeleteTx），Query 经 Spec() 物化为后端无关的 QuerySpec
 // （AND/OR 条件、排序、预加载、字段裁剪、分组、分页、悲观锁语义位），
 // 由实现方翻译为具体查询语句——参考 gormrepo 的 applySpec。
+// 生命周期: Stable
 package crud

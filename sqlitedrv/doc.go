@@ -30,4 +30,5 @@
 // 直接 import `modernc.org/sqlite` 等同名注册者仍会冲突。gormx 只保证
 // **不替你做决定**；驱动注册者唯一性由选用 sqlite 的消费方自行保证。
 // mattn 系（`gorm.io/driver/sqlite`）注册的是 "sqlite3"，与 glebarez/modernc 不冲突。
+// 生命周期: Experimental
 package sqlitedrv

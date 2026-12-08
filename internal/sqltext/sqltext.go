@@ -11,6 +11,8 @@
 //     与 MySQL 方言）；
 //   - 反斜杠转义（\' / \"，MySQL 方言）——下一字节原样跳过；反引号为
 //     标识符引号，不适用反斜杠转义。
+//
+// 生命周期: Experimental
 package sqltext
 
 import "strings"

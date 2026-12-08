@@ -1,0 +1,80 @@
+# gormx API 生命周期清单
+#
+# 口径单源见 oekit/matrix-tools/docs/api-lifecycle-guide.md
+# （三档分级、breaking 定义、since 复算公式、嵌套模块边界与 symbols remove 纪律）。
+#
+# 双面设计（与 middleware / pkg / logx 等仓的 api-lifecycle.yaml 同源、独立成册）：
+# 本文件既是「声明面」（每个生产包的稳定性分级 + 定级理由，供消费方与 AI 对齐），
+# 也是「可执行面」（由 matrix-tools 的门禁脚本逐条校验，违反即红）。
+#
+#   1. 清单里登记的每个包，其**包注释标记**必须与本清单的 level 一致——
+#      「文档里写了但代码里没改」的漂移在门禁处变红；
+#   2. 清单必须覆盖**全部生产包**（新增包不登记 = 门禁报「未登记」）；
+#   3. Deprecated 条目必须给 replacement（完整符号路径）且该符号必须真实存在。
+#
+# 为什么清单住本仓、门禁住 matrix-tools：判定逻辑放治理仓，本仓只留声明面
+# （清单 + 包注释标记 + docs/api-compat.md），消费方依赖图不受影响。
+#
+# since 口径（口径书第二节单一公式）：since = 当前级别承诺的起点 =
+# 该包最后一次已公告 breaking 之后的下一个已发布版本；若该包自落地以来从未
+# 有过 breaking，则取该包首次落地的已发布版本。本仓无嵌套模块（仅根 go.mod），
+# 版本线为顶层 vX.Y.Z。定级两把尺：实测下游生产消费方计数 + 历史 breaking
+# 与判据成熟度，两个事实均写入 reason（消费方为零的包默认 Experimental）。
+#
+# 「实测消费方」口径（可复算）：oekit 工作区（/Users/zhangyi/XiaomiMiMoProjects/oekit）
+# 除 gormx 自身外的全部 git 仓，逐仓扫 HEAD 源码里 "github.com/oekit/gormx"
+# 及其子包的 Go import；伞仓 oekit 的 matrix.go 只有 BOM 元数据字符串，
+# 不是 import，不计入。计数单位是「消费方仓数」+「import 文件数」。
+
+version: 1
+
+packages:
+  # ── Stable（3 个）：有真实下游 + 接口面已定型 ──
+  - pkg: .
+    level: Stable
+    since: v0.17.0
+    reason: GORM 客户端封装根包（Open/OpenMySQL/WithConnectionPool 连接池、Paginate 分页、InTransactionContext 事务、Model/IntSoftDelete 模型基座、FilterBuilder/SubqueryIn、RunWithAdvisoryLock、dialect.DateBucket、redact、AuditPlugin、SingletonRepo 等装配与导出面，包名 gormx）。按本清单口径实测消费方 1 个仓 2 个生产 import 文件（oekit/data：gormx/generic.go、gormx/shell.go；伞仓 oekit 的 matrix.go 仅 BOM 元数据字符串，不计 import）。破坏史：v0.8.0 BREAKING 根包 OpenPureGoSQLite 移出（#72）、v0.9.0 BREAKING WithConnectionPool 参数顺序对齐（#76）、v0.11.12 审计批改可观测语义（IntSoftDelete.Scan fail-closed、分页溢出回显一致、ILIKE 方言 MySQL 改写 LOWER）、v0.14.0 OpenMySQL 漏配 Host/Port 改 fail-fast（⚠ 行为面）、v0.16.2 DateBucket MySQL 统一返回 YYYY-MM-DD 文本（parseTime=true 下不再 RFC3339，可观测语义变更）；v0.17.0 仅 additive（TxRepository Delete 事务对称、intsoftdelete UniqueAliveIndexSQL 辅助）。故稳定承诺自 v0.17.0（最后行为变更 v0.16.2 的下一发布版）起算。
+  - pkg: crud
+    level: Stable
+    since: v0.11.13
+    reason: 框架无关 CRUD 泛型 Service/Repository（BaseService/Reader/Writer/TxRepository/Query fail-closed 白名单、分页信封、事务感知钩子），本仓消费面最大的包。按本清单口径实测消费方 2 个仓 12 个生产 import 文件（oekit/data：cached/ 六文件 + crud/shell.go、crud/generic.go、gormrepo/shell.go 共 9；oekit/hertz：crudh/query.go、handler.go、options.go 共 3；测试 import 另计）。破坏史：v0.6.0 BREAKING 主键泛型化（ID comparable）、v0.7.0 BREAKING Writer 写方法签名加 (int64, error)、v0.11.12 #154/#155 标识符白名单 fail-closed 与 Page 入口归一（多字段 order 串等此前裸内插的调用形态整条丢弃，可观测语义变更，为最后已公告 breaking）；v0.11.15 #196 Omit 白名单收口属 #154 已公告契约的信号面收敛（Omit 列名不拼 SQL），v0.13.0 溢出回退属向 #233 已声明口径收敛的修复，v0.17.0 事务感知钩子为新增导出且旧签名不动（additive）。故稳定承诺自 v0.11.13（最后 breaking v0.11.12 的下一发布版）起算。
+  - pkg: gormrepo
+    level: Stable
+    since: v0.6.1
+    reason: GORM 仓储实现（GormRepository[T,ID]/BatchCreate/GetByIDForUpdate/查询装饰器与 scope 注入），crud 接口的规范 GORM 侧落地，与 crud 同波演进。按本清单口径实测消费方 1 个仓 1 个生产 import 文件（oekit/data：gormrepo/shell.go；data/cached 两个集成测试文件单列测试面）。破坏史：v0.6.0 BREAKING 主键泛型化（GormRepository[T] → [T, ID comparable]，WithQueryDecorator/WithScopeRequired 维持 [T] 不迁移）为最后已公告 breaking；v0.11.15 #194 GetByIDForUpdate 主键列名 schema 解析属修复「非 id 主键 100% no such column」的失实承诺收敛（向文档已声明语义收敛的 bug 修复，不计 breaking），v0.14.1 分页 tiebreaker 对齐 #95 口径、v0.17.0 BatchCreate 显式事务消除部分提交同为收敛修复。故稳定承诺自 v0.6.1（最后 breaking v0.6.0 的下一发布版）起算。
+
+  # ── Experimental（7 个）：零生产消费方 / internal 内部件 / 新包判据未成熟 ──
+  - pkg: migrate
+    level: Experimental
+    since: v0.16.1
+    reason: 「裸 SQL 脚本 + 单层平铺清单」建表/升级执行器（Target 目录全量执行、SplitStatements、IsIgnorableError 幂等白名单、advisory lock、多列 ALTER 拆单列，kuboard-go 已验证实现上移）。按本清单口径实测消费方 0 个仓 0 个 import 文件——零生产下游按口径默认 Experimental，升级风险自负。破坏史明确：v0.12.1 SplitStatements 未闭合块注释 fail-closed（BREAKING 签名 +error）、v0.16.0 BREAKING 删除无 ctx 兼容入口 Run(d, opts)（RunContext 单入口，0 生产调用方）。最后 breaking v0.16.0 的下一发布版为 v0.16.1，since 记 v0.16.1；首个真实消费方接手后再评估转 Stable。
+  - pkg: sqlitedrv
+    level: Experimental
+    since: v0.12.1
+    reason: opt-in 纯 Go sqlite 驱动入口（把 glebarez 驱动的 init 注册副作用隔离子包，#72；Open/WithDrv）。按本清单口径实测 oekit 工作区生产消费方 0 个仓 0 个 import 文件（仓内测试自用不计入）。破坏史：v0.12.0 BREAKING 删除迁移别名 OpenPureGoSQLite（#72 迁移期旧名接替者退役，签名不变纯改名）。最后 breaking v0.12.0 的下一发布版为 v0.12.1，since 记 v0.12.1；驱动兼容矩阵（glebarez/modernc 边界）仍随上游演进，消费方出现前定级 Experimental。
+  - pkg: scoper
+    level: Experimental
+    since: v0.11.3
+    reason: 行级 scope 双轨面（Rule[T] 单源驱动 SQL WHERE 面与内存 Allows 面，WithBuiltinRows builtin 侧 fail-closed，#102）。按本清单口径实测消费方 0 个仓 0 个 import 文件（oekit/data 走 tenant 强制注入或 gormrepo WithScopeRequired，无链外 scoper import）——零生产下游按口径默认 Experimental、升级风险自负。#195（v0.11.15）builtin 侧完整性 fail-closed 属向 WithBuiltinRows godoc 已声明契约收敛的修复（误配此前 panic / 非法 SQL 非文档形态），不计 breaking；自落地无已公告 breaking，since 取首次落地发布版 v0.11.3。
+  - pkg: datatypes
+    level: Experimental
+    since: v0.11.3
+    reason: 泛型 JSON 列类型（JSONSlice[T]/JSONMap[K,V]，Scan/Value 五件套、nil↔NULL 与空集合可区分，#80）。按本清单口径实测消费方 1 个仓 1 个生产 import 文件 + 1 个测试文件（均 oekit/data）。判据成熟度低：v0.11.3 新落地、API 演进方向（更多列类型/驱动兼容矩阵）未定型，虽已有真实下游且落地以来零破坏，仍按「新包默认 Experimental」定级、升级风险自负；是下一个 Stable 晋升候选。since 取首次落地发布版 v0.11.3。
+  - pkg: tenant
+    level: Experimental
+    since: v0.15.0
+    reason: 多租户强制谓词注入子包（#225，经 GORM 回调 Register 的存储层强制注入面，与 scoper 调用侧显式 Scopes 互补）。按本清单口径实测消费方 0 个仓 0 个 import 文件。v0.15.0 新落地（2026-11-24），注入语义（谓词强制/Default 桶/软删谓词/WithoutScope 逃生门）尚未经生产下游验证，定级 Experimental、升级风险自负；自落地无破坏，since 取首次落地发布版 v0.15.0。
+  - pkg: internal/sqlident
+    level: Experimental
+    since: v0.11.14
+    reason: SQL 标识符白名单正则单源（根包 SubqueryIn column 与 crud Where/Or field 共用一份，#174）。internal/ 包：Go 编译期即禁止模块外 import，实测外部消费方恒为 0，按口径书「internal/ 内部件默认 Experimental」定级。v0.11.14 从根包/crud 双份正则收敛单源时首次随版发布，since 记 v0.11.14。
+  - pkg: internal/sqltext
+    level: Experimental
+    since: v0.11.14
+    reason: 「引号/括号感知的顶层分隔符切分」单源（redact 与 migrate 共用一份带逃逸的正典版，#175；逃逸口径以 redact 版为准）。internal/ 包：外部不可 import、消费方恒为 0，按口径书定级 Experimental。v0.11.14 首次随版发布，since 记 v0.11.14。
+
+# 本波无 Deprecated 包，也无已标 // Deprecated: 的导出符号——symbols 段留空。
+# symbol 级退役登记口径（与 packages 段分工）：源码有 // Deprecated: 标记就必须
+# 在此注册 since/remove/reason/replacement 四件套；remove 为承诺删除的最晚版本，
+# 最新顶层 tag ≥ remove 而符号仍在 ⇒ 门禁判红。
+symbols:
