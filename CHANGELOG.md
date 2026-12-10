@@ -1,5 +1,9 @@
 
 
+## [v0.17.1] — 2026-12-10
+
+- feat(api-lifecycle): 接入 API 生命周期清单与门禁（--check-compat-doc）（#353）; docs: v0.17.0 特性契约入 README（#352）; ci(security): 启用 CodeQL 定时扫描（oekit/oekit#388）
+
 ## [v0.17.0] — 2026-12-08
 
 - feat(crud): Delete 支持 TxRepository 事务对称回滚（#343）; feat(crud): 新增 SetBeforeUpdateTx/SetAfterUpdateTx/SetBeforeDeleteTx/SetAfterDeleteTx 事务感知钩子并收敛旧钩子契约（#344）; fix(gormrepo): BatchCreate 显式包裹事务消除 SkipDefaultTransaction 下部分提交（#345）; feat(intsoftdelete): 补充唯一键共存警示与 UniqueAliveIndexSQL DDL 辅助（#346）
