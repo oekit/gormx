@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -188,5 +189,118 @@ func TestWithSkipProbe_OptionWiring(t *testing.T) {
 	WithSkipProbe()(oc)
 	if !oc.skipProbe {
 		t.Fatal("WithSkipProbe 必须置位 skipProbe")
+	}
+}
+
+// TestHasSkipProbe HasSkipProbe 只预扫开关，供 postgresdrv 等入口子包复用
+// （#374）：无开关 / 其他选项不误判，WithSkipProbe 必须判真。
+func TestHasSkipProbe(t *testing.T) {
+	if HasSkipProbe() {
+		t.Error("空 opts 不应判为跳过探活")
+	}
+	if HasSkipProbe(WithConnectionPool(10, 2, time.Hour)) {
+		t.Error("与探活无关的选项不应误判")
+	}
+	if !HasSkipProbe(WithSkipProbe()) {
+		t.Error("WithSkipProbe 必须被识别")
+	}
+}
+
+// #375 OpenMySQLDSN DSN 直传——ParseDSN/FormatDSN 校验规范化 + 构造期护栏。
+
+// TestOpenMySQLDSN_EmptyDSNFailFast 空 DSN 构造期拒绝。
+func TestOpenMySQLDSN_EmptyDSNFailFast(t *testing.T) {
+	if _, err := OpenMySQLDSN("  "); err == nil || !strings.Contains(err.Error(), "dsn is empty") {
+		t.Fatalf("空 DSN 应构造期 fail-fast, got: %v", err)
+	}
+}
+
+// TestOpenMySQLDSN_MalformedDSNFailFast 非法 DSN 构造期拒绝（不落到 dial）。
+func TestOpenMySQLDSN_MalformedDSNFailFast(t *testing.T) {
+	if _, err := OpenMySQLDSN("not-a-dsn"); err == nil || !strings.Contains(err.Error(), "parse mysql dsn") {
+		t.Fatalf("非法 DSN 应构造期 fail-fast, got: %v", err)
+	}
+}
+
+// TestOpenMySQLDSN_EmptyHostFailFast host 缺失构造期拒绝（#375）：驱动 normalize
+// 会把空 Addr 兜成 127.0.0.1:3306，必须在这里拦住，不能静默连本机。
+func TestOpenMySQLDSN_EmptyHostFailFast(t *testing.T) {
+	for _, dsn := range []string{
+		"user:pass@/shop",
+		"user@tcp()/shop",
+		"user@tcp(:3306)/shop",
+		"/shop",
+	} {
+		if _, err := OpenMySQLDSN(dsn); err == nil || !strings.Contains(err.Error(), "host is empty") {
+			t.Errorf("DSN %q 应点名 host 为空, got: %v", dsn, err)
+		}
+	}
+}
+
+// TestOpenMySQLDSN_PortFailFast port 越界/非法构造期拒绝。
+func TestOpenMySQLDSN_PortFailFast(t *testing.T) {
+	for _, dsn := range []string{
+		"user@tcp(127.0.0.1:abc)/shop",
+		"user@tcp(127.0.0.1:0)/shop",
+		"user@tcp(127.0.0.1:65536)/shop",
+		"user@tcp(127.0.0.1:-1)/shop",
+	} {
+		if _, err := OpenMySQLDSN(dsn); err == nil || !strings.Contains(err.Error(), "out of range 1..65535") {
+			t.Errorf("DSN %q 应点名合法端口区间, got: %v", dsn, err)
+		}
+	}
+	// 显式空端口（tcp(host:)）同样拒绝。
+	if _, err := OpenMySQLDSN("user@tcp(127.0.0.1:)/shop"); err == nil || !strings.Contains(err.Error(), "port") {
+		t.Fatalf("显式空端口应构造期拒绝, got: %v", err)
+	}
+}
+
+// TestOpenMySQLDSN_LiveMySQL 真实 MySQL 端到端（env-gated，沿用仓内集成测试
+// 口径）：成功打开、池默认 MaxOpenConns=100、WithConnectionPool 覆盖、
+// WithSkipProbe 可打开。DSN 缺失时 Skip——普通单测不依赖真实 MySQL；CI
+// integration job 设置 GORMX_TEST_MYSQL_DSN 后执行。
+func TestOpenMySQLDSN_LiveMySQL(t *testing.T) {
+	dsn := os.Getenv("GORMX_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("GORMX_TEST_MYSQL_DSN 未设置（真实 MySQL 集成专用）")
+	}
+
+	db, err := OpenMySQLDSN(dsn)
+	if err != nil {
+		t.Fatalf("OpenMySQLDSN: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+	if got := sqlDB.Stats().MaxOpenConnections; got != defaultMySQLMaxOpenConns {
+		t.Fatalf("默认 MaxOpenConns = %d, want %d（与 OpenMySQL 一致）", got, defaultMySQLMaxOpenConns)
+	}
+
+	// WithSkipProbe：真实 MySQL 上构造期追加探活被跳过，入口仍应可用。
+	db2, err := OpenMySQLDSN(dsn, WithSkipProbe())
+	if err != nil {
+		t.Fatalf("WithSkipProbe 下打开应成功: %v", err)
+	}
+	if sqlDB2, derr := db2.DB(); derr == nil {
+		defer func() { _ = sqlDB2.Close() }()
+		if perr := sqlDB2.Ping(); perr != nil {
+			t.Fatalf("打开后显式 Ping 应成功: %v", perr)
+		}
+	}
+
+	// 池默认可被调用方显式覆盖。
+	db3, err := OpenMySQLDSN(dsn, WithConnectionPool(7, 3, time.Hour))
+	if err != nil {
+		t.Fatalf("覆盖连接池打开应成功: %v", err)
+	}
+	sqlDB3, err := db3.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	defer func() { _ = sqlDB3.Close() }()
+	if got := sqlDB3.Stats().MaxOpenConnections; got != 7 {
+		t.Fatalf("覆盖后 MaxOpenConns = %d, want 7", got)
 	}
 }
