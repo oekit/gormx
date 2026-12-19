@@ -1,5 +1,11 @@
 
 
+## [v0.18.0] — 2026-12-19
+
+- feat: postgresdrv 子包 + OpenMySQLDSN DSN 直传（#374 #375）——新增 postgresdrv 驱动隔离子包（构造期 DSN 校验 fail-fast、池默认/日志透传、WithSkipProbe 跳过构造期 Ping）与根包 HasSkipProbe 预扫助手；新增 OpenMySQLDSN（ParseDSN 校验 + FormatDSN 规范化，拒绝空 DSN/空 host/非法 port）
+
+关联问题单：gormx#374、gormx#375。
+
 ## [v0.17.1] — 2026-12-10
 
 - feat(api-lifecycle): 接入 API 生命周期清单与门禁（--check-compat-doc）（#353）; docs: v0.17.0 特性契约入 README（#352）; ci(security): 启用 CodeQL 定时扫描（oekit/oekit#388）
