@@ -45,7 +45,7 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 
 ## 本仓承诺
 
-本仓无嵌套模块（仅根 `go.mod`），生产包共 10 个，清单全覆盖。
+本仓无嵌套模块（仅根 `go.mod`），生产包共 11 个，清单全覆盖。
 下表 `since` 列即**承诺起点**（当前级别承诺自哪一版起生效），与
 `api-lifecycle.yaml` 逐行严格一致（`--check-compat-doc` 门禁核对）：
 
@@ -56,6 +56,7 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 | `gormrepo` | Stable | v0.6.1 | GORM 仓储实现：同一 minor 线内只 additive |
 | `migrate` | Experimental | v0.16.1 | 裸 SQL 建表/升级执行器，不承诺兼容，升级风险自负 |
 | `sqlitedrv` | Experimental | v0.12.1 | opt-in 纯 Go sqlite 驱动入口，不承诺兼容 |
+| `postgresdrv` | Experimental | v0.18.0 | opt-in PostgreSQL 驱动入口，不承诺兼容 |
 | `scoper` | Experimental | v0.11.3 | 行级 scope 双轨面，不承诺兼容，升级风险自负 |
 | `datatypes` | Experimental | v0.11.3 | 泛型 JSON 列类型（新包），不承诺兼容 |
 | `tenant` | Experimental | v0.15.0 | 多租户强制谓词注入（新包），不承诺兼容 |
@@ -100,6 +101,8 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 - **sqlitedrv**：oekit 工作区生产消费 0 仓 / 0 文件（仓内测试自用不计），
   v0.12.0 BREAKING 删迁移别名 OpenPureGoSQLite ⇒ **Experimental**，`since` 记
   下一发布版 v0.12.1。
+- **postgresdrv**：oekit 工作区生产消费 0 仓 / 0 文件（仓内测试自用不计），
+  #374 新落地 ⇒ **Experimental**，`since` 记首次落地发布版 v0.18.0。
 - **scoper / datatypes / tenant**：scoper 与 tenant 为 0 消费仓 / 0 文件 ⇒
   **Experimental**（scoper 自落地无已公告 breaking，`since` 记 v0.11.3；tenant
   为 v0.15.0 新包，`since` 记 v0.15.0）；datatypes 有 1 个消费仓（`oekit/data`）

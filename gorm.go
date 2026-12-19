@@ -29,8 +29,8 @@ type openConfig struct {
 	connLifetimeSet bool
 	connIdleTimeSet bool
 	logger          gormLogger.Interface
-	// skipProbe 跳过构造期连通性验证（WithSkipProbe，#262，当前仅
-	// OpenMySQL 消费）。
+	// skipProbe 跳过构造期连通性验证（WithSkipProbe，#262，当前
+	// OpenMySQL / OpenMySQLDSN / postgresdrv 消费）。
 	skipProbe bool
 }
 
@@ -43,14 +43,29 @@ func WithLogger(l gormLogger.Interface) OpenOption {
 	}
 }
 
-// WithSkipProbe 跳过构造期连通性验证（#262，当前仅 OpenMySQL 消费——
-// 构造后的显式 Ping）。仅供测试 / 离线场景使用，生产路径不要关闭：
-// 构造期 Ping 是「配置错连 / 服务不可达却带着死实例继续跑」的最后防线。
-// 注意跳过的只是 OpenMySQL 追加的验证，gorm.Open 自身的拨号行为不变。
+// WithSkipProbe 跳过构造期连通性验证（#262，当前 OpenMySQL / OpenMySQLDSN /
+// postgresdrv 消费——构造后的显式 Ping）。仅供测试 / 离线场景使用，生产
+// 路径不要关闭：构造期 Ping 是「配置错连 / 服务不可达却带着死实例继续跑」
+// 的最后防线。注意跳过的只是入口子包追加的验证，gorm.Open 自身的自动
+// Ping 行为不变（需要跳过它时传
+// WithGormOptions(&gorm.Config{DisableAutomaticPing: true})）。
 func WithSkipProbe() OpenOption {
 	return func(c *openConfig) {
 		c.skipProbe = true
 	}
+}
+
+// HasSkipProbe 报告 opts 中是否包含 WithSkipProbe。
+//
+// OpenOption 的载体 openConfig 是根包私有类型，驱动入口子包（如
+// postgresdrv）无法自行预扫 opts；本函数应用一遍 opts 只取 skipProbe
+// 开关，不改变选项的幂等字段赋值语义（与 OpenMySQL 的预扫口径一致）。
+func HasSkipProbe(opts ...OpenOption) bool {
+	oc := &openConfig{}
+	for _, opt := range opts {
+		opt(oc)
+	}
+	return oc.skipProbe
 }
 
 // WithGormOptions 追加底层 gorm.Option（如

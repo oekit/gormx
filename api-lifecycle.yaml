@@ -43,7 +43,7 @@ packages:
     since: v0.6.1
     reason: GORM 仓储实现（GormRepository[T,ID]/BatchCreate/GetByIDForUpdate/查询装饰器与 scope 注入），crud 接口的规范 GORM 侧落地，与 crud 同波演进。按本清单口径实测消费方 1 个仓 1 个生产 import 文件（oekit/data：gormrepo/shell.go；data/cached 两个集成测试文件单列测试面）。破坏史：v0.6.0 BREAKING 主键泛型化（GormRepository[T] → [T, ID comparable]，WithQueryDecorator/WithScopeRequired 维持 [T] 不迁移）为最后已公告 breaking；v0.11.15 #194 GetByIDForUpdate 主键列名 schema 解析属修复「非 id 主键 100% no such column」的失实承诺收敛（向文档已声明语义收敛的 bug 修复，不计 breaking），v0.14.1 分页 tiebreaker 对齐 #95 口径、v0.17.0 BatchCreate 显式事务消除部分提交同为收敛修复。故稳定承诺自 v0.6.1（最后 breaking v0.6.0 的下一发布版）起算。
 
-  # ── Experimental（7 个）：零生产消费方 / internal 内部件 / 新包判据未成熟 ──
+  # ── Experimental（8 个）：零生产消费方 / internal 内部件 / 新包判据未成熟 ──
   - pkg: migrate
     level: Experimental
     since: v0.16.1
@@ -56,6 +56,10 @@ packages:
     level: Experimental
     since: v0.11.3
     reason: 行级 scope 双轨面（Rule[T] 单源驱动 SQL WHERE 面与内存 Allows 面，WithBuiltinRows builtin 侧 fail-closed，#102）。按本清单口径实测消费方 0 个仓 0 个 import 文件（oekit/data 走 tenant 强制注入或 gormrepo WithScopeRequired，无链外 scoper import）——零生产下游按口径默认 Experimental、升级风险自负。#195（v0.11.15）builtin 侧完整性 fail-closed 属向 WithBuiltinRows godoc 已声明契约收敛的修复（误配此前 panic / 非法 SQL 非文档形态），不计 breaking；自落地无已公告 breaking，since 取首次落地发布版 v0.11.3。
+  - pkg: postgresdrv
+    level: Experimental
+    since: v0.18.0
+    reason: opt-in PostgreSQL 驱动入口子包（#374）：Open(dsn, opts...) 经 gorm.io/driver/postgres 打开，构造期校验 DSN（空 host / 非法 port fail-fast）+ Ping 探活（WithSkipProbe 可跳过）+ 连接池默认 MaxOpen=100 / MaxIdle=10 / ConnMaxLifetime=30m，与 OpenMySQL 对称；根包生产代码零 PG 驱动 import（deps_postgres_link_test.go 钉住）。按本清单口径实测消费方 0 个仓 0 个 import 文件，新包判据未成熟，定级 Experimental、升级风险自负；自落地无 breaking，since 取首次落地发布版 v0.18.0。
   - pkg: datatypes
     level: Experimental
     since: v0.11.3
