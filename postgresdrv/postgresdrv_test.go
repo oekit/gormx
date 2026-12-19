@@ -66,6 +66,43 @@ func TestOpen_InvalidPortFailFast(t *testing.T) {
 	}
 }
 
+// TestOpen_PortHostCountMismatchFailFast port 数与 host 数的构造期口径与
+// pgx/libpq 同款（pgconn/config.go）：恰好 1 个 port 作用于全部 host（合法）；
+// port 数 >1 且 ≠ host 数 ⇒ 驱动侧本就报 could not match N port numbers to
+// M hosts，构造期同口径拒绝，不猜映射关系。URL 形态的裸数字段（无冒号）
+// 按 pgx 同口径视为 host 名，不是 port。
+func TestOpen_PortHostCountMismatchFailFast(t *testing.T) {
+	// 恰好 1 个 port：作用于全部 host，合法。
+	for _, dsn := range []string{
+		"postgres://app@10.0.0.1:5432,10.0.0.2:5432,10.0.0.3:5432/shop",
+		"postgres://app@10.0.0.1,10.0.0.2,10.0.0.3:5432/shop",
+		"host=10.0.0.1,10.0.0.2 port=5433 user=app dbname=shop",
+	} {
+		db, err := postgresdrv.Open(dsn, skipProbeOpts()...)
+		if err != nil {
+			t.Errorf("单 port 作用于全部 host 应合法, DSN %q: %v", dsn, err)
+		}
+		if db != nil {
+			if sqlDB, derr := db.DB(); derr == nil {
+				_ = sqlDB.Close()
+			}
+		}
+	}
+	// port 数 >1 且 ≠ host 数：构造期拒绝（与 pgx 报错口径一致）。URL 形态
+	// 的不匹配组合会被 net/url 更早拒绝（逗号进不了合法端口段，同样构造期
+	// fail-fast，见 TestOpen_MalformedDSNFailFast 同层），故此处只列
+	// keyword 形态——它才是 count 校验的真实入口。
+	for _, dsn := range []string{
+		"host=10.0.0.1,10.0.0.2,10.0.0.3 port=5432,5433 user=app dbname=shop",
+		"host=db-a,db-b,db-c port=5432,5433 user=app dbname=shop",
+	} {
+		if _, err := postgresdrv.Open(dsn, skipProbeOpts()...); err == nil ||
+			!strings.Contains(err.Error(), "could not match") {
+			t.Errorf("port 数与 host 数不匹配应拒绝, DSN %q, got: %v", dsn, err)
+		}
+	}
+}
+
 // TestOpen_MalformedDSNFailFast 非法 DSN 构造期拒绝（不落到 dial）。
 func TestOpen_MalformedDSNFailFast(t *testing.T) {
 	for _, dsn := range []string{

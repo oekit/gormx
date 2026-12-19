@@ -43,8 +43,13 @@ func validateDSN(dsn string) error {
 		return nil
 	}
 	ports := strings.Split(portRaw, ",")
+	// 与 pgx/libpq 同款（pgconn/config.go）：恰好 1 个 port 作用于全部
+	// host；port 数 >1 且 ≠ host 数 ⇒ 驱动侧本就拒绝（could not match N
+	// port numbers to M hosts），构造期同口径拒绝，不猜映射关系。
+	if len(ports) > 1 && len(ports) != len(hosts) {
+		return pkgerrors.Newf("postgresdrv: postgres dsn could not match %d port numbers to %d hosts", len(ports), len(hosts))
+	}
 	for i := range hosts {
-		// 与 pgx 同款：port 列表短于 host 列表时，缺省项复用第一个 port。
 		p := ports[0]
 		if i < len(ports) {
 			p = ports[i]
