@@ -1,5 +1,11 @@
 
 
+## [v0.19.0] — 2026-12-20
+
+- feat: 新增 MySQL/PostgreSQL 主从入口（OpenMySQLCluster / OpenMySQLClusterDSN / postgresdrv.OpenCluster）——逐节点校验与探活聚合、dbresolver 读写分拆（#383）
+
+关联问题单：gormx#383。
+
 ## [v0.18.0] — 2026-12-19
 
 - feat: postgresdrv 子包 + OpenMySQLDSN DSN 直传（#374 #375）——新增 postgresdrv 驱动隔离子包（构造期 DSN 校验 fail-fast、池默认/日志透传、WithSkipProbe 跳过构造期 Ping）与根包 HasSkipProbe 预扫助手；新增 OpenMySQLDSN（ParseDSN 校验 + FormatDSN 规范化，拒绝空 DSN/空 host/非法 port）
