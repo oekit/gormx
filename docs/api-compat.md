@@ -56,7 +56,7 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 | `gormrepo` | Stable | v0.6.1 | GORM 仓储实现：同一 minor 线内只 additive |
 | `migrate` | Experimental | v0.16.1 | 裸 SQL 建表/升级执行器，不承诺兼容，升级风险自负 |
 | `sqlitedrv` | Experimental | v0.12.1 | opt-in 纯 Go sqlite 驱动入口，不承诺兼容 |
-| `postgresdrv` | Experimental | v0.18.0 | opt-in PostgreSQL 驱动入口，不承诺兼容 |
+| `postgresdrv` | Experimental | v0.18.0 | opt-in PostgreSQL 驱动入口（Open + OpenCluster 主从读分拆，additive #383），不承诺兼容 |
 | `scoper` | Experimental | v0.11.3 | 行级 scope 双轨面，不承诺兼容，升级风险自负 |
 | `datatypes` | Experimental | v0.11.3 | 泛型 JSON 列类型（新包），不承诺兼容 |
 | `tenant` | Experimental | v0.15.0 | 多租户强制谓词注入（新包），不承诺兼容 |

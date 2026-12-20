@@ -59,7 +59,7 @@ packages:
   - pkg: postgresdrv
     level: Experimental
     since: v0.18.0
-    reason: opt-in PostgreSQL 驱动入口子包（#374）：Open(dsn, opts...) 经 gorm.io/driver/postgres 打开，构造期校验 DSN（空 host / 非法 port fail-fast）+ Ping 探活（WithSkipProbe 可跳过）+ 连接池默认 MaxOpen=100 / MaxIdle=10 / ConnMaxLifetime=30m，与 OpenMySQL 对称；根包生产代码零 PG 驱动 import（deps_postgres_link_test.go 钉住）。按本清单口径实测消费方 0 个仓 0 个 import 文件，新包判据未成熟，定级 Experimental、升级风险自负；自落地无 breaking，since 取首次落地发布版 v0.18.0。
+    reason: opt-in PostgreSQL 驱动入口子包（#374）：Open(dsn, opts...) 经 gorm.io/driver/postgres 打开，构造期校验 DSN（空 host / 非法 port fail-fast）+ Ping 探活（WithSkipProbe 可跳过）+ 连接池默认 MaxOpen=100 / MaxIdle=10 / ConnMaxLifetime=30m，与 OpenMySQL 对称；v0.19.0 起补 OpenCluster(masterDSN, replicaDSNs, opts...) 主从读分拆（#383，纯 additive：校验/逐节点探活聚合点名 master/replica[i]/dbresolver 装配，与根包 OpenMySQLCluster 同构）；根包生产代码零 PG 驱动 import（deps_postgres_link_test.go 钉住）。按本清单口径实测消费方 0 个仓 0 个 import 文件，新包判据未成熟，定级 Experimental、升级风险自负；自落地无 breaking，since 取首次落地发布版 v0.18.0。
   - pkg: datatypes
     level: Experimental
     since: v0.11.3
