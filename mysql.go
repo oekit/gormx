@@ -68,11 +68,8 @@ const (
 func OpenMySQL(cfg MySQLConfig, opts ...OpenOption) (*gorm.DB, error) {
 	// 构造期 fail-fast（#262）：配置缺口在拨号前拒绝（redisx#217 同族口径
 	// ——「漏配 host 不是错误而是改连本机」，改连本机恰是事故面本身）。
-	if cfg.Host == "" {
-		return nil, pkgerrors.New("gormx: mysql host is empty (config key host)——漏配 host 不是「改连本机」的暗号而是配置缺口（\":3306\" 经 Go dial 解析为回环），本机恰有 MySQL 时构造成功、数据写进错误实例且零日志")
-	}
-	if cfg.Port < 1 || cfg.Port > 65535 {
-		return nil, pkgerrors.Newf("gormx: mysql port %d out of range 1..65535 (config key port)", cfg.Port)
+	if err := validateMySQLConfig(cfg); err != nil {
+		return nil, err
 	}
 
 	dsn, err := buildMySQLDSN(cfg)
@@ -80,6 +77,31 @@ func OpenMySQL(cfg MySQLConfig, opts ...OpenOption) (*gorm.DB, error) {
 		return nil, err
 	}
 
+	// 池默认值在前、调用方 opts 在后：显式传入的 OpenOption 可覆盖默认池
+	// 配置（选项次序 = 后写者生效）。#76：maxOpen 在前。
+	opts = append([]OpenOption{mysqlPoolOption(cfg)}, opts...)
+
+	return openMySQL(dsn, opts...)
+}
+
+// validateMySQLConfig 构造期 fail-fast（#262）：Host 空 / Port 不在 1..65535
+// 在拨号前拒绝（redisx#217 同族口径）。OpenMySQL 与 OpenMySQLCluster 的
+// master/逐副本校验共用同一份口径（#383）。
+func validateMySQLConfig(cfg MySQLConfig) error {
+	if cfg.Host == "" {
+		return pkgerrors.New("gormx: mysql host is empty (config key host)——漏配 host 不是「改连本机」的暗号而是配置缺口（\":3306\" 经 Go dial 解析为回环），本机恰有 MySQL 时构造成功、数据写进错误实例且零日志")
+	}
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return pkgerrors.Newf("gormx: mysql port %d out of range 1..65535 (config key port)", cfg.Port)
+	}
+	return nil
+}
+
+// mysqlPoolOption 归一 MySQLConfig 的池零值（#262/#375：MaxIdle≤0→10、
+// MaxOpen≤0→100、ConnMaxLifeMin=0→30m，显式负 lifetime = 真正不限制）并
+// 返回池 OpenOption。OpenMySQL 与 OpenMySQLCluster 的 master 共用同一份
+// 默认口径（#383）。
+func mysqlPoolOption(cfg MySQLConfig) OpenOption {
 	if cfg.MaxIdleConns <= 0 {
 		cfg.MaxIdleConns = defaultMySQLMaxIdleConns
 	}
@@ -94,12 +116,7 @@ func OpenMySQL(cfg MySQLConfig, opts ...OpenOption) (*gorm.DB, error) {
 	if connMaxLife == 0 {
 		connMaxLife = defaultMySQLConnMaxLifetime
 	}
-
-	// 池默认值在前、调用方 opts 在后：显式传入的 OpenOption 可覆盖默认池
-	// 配置（选项次序 = 后写者生效）。#76：maxOpen 在前。
-	opts = append([]OpenOption{WithConnectionPool(cfg.MaxOpenConns, cfg.MaxIdleConns, connMaxLife)}, opts...)
-
-	return openMySQL(dsn, opts...)
+	return WithConnectionPool(cfg.MaxOpenConns, cfg.MaxIdleConns, connMaxLife)
 }
 
 // OpenMySQLDSN 从完整 MySQL DSN 创建 GORM DB 实例（#375），适用于迁移工具等
