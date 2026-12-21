@@ -52,14 +52,14 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 | 包 | 级别 | since | 说明 |
 |---|---|---|---|
 | `.`（包名 `gormx`） | Stable | v0.17.0 | GORM 客户端封装根包：同一 minor 线内只 additive |
-| `crud` | Stable | v0.11.13 | 框架无关 CRUD 泛型 Service/Repository：同一 minor 线内只 additive |
+| `crud` | Stable | v0.20.0 | 框架无关 CRUD 泛型 Service/Repository：同一 minor 线内只 additive（v0.20.0 BREAKING 删旧非事务钩子与 WithNotFoundErr） |
 | `gormrepo` | Stable | v0.6.1 | GORM 仓储实现：同一 minor 线内只 additive |
 | `migrate` | Experimental | v0.16.1 | 裸 SQL 建表/升级执行器，不承诺兼容，升级风险自负 |
 | `sqlitedrv` | Experimental | v0.12.1 | opt-in 纯 Go sqlite 驱动入口，不承诺兼容 |
 | `postgresdrv` | Experimental | v0.18.0 | opt-in PostgreSQL 驱动入口（Open + OpenCluster 主从读分拆，additive #383），不承诺兼容 |
 | `scoper` | Experimental | v0.11.3 | 行级 scope 双轨面，不承诺兼容，升级风险自负 |
 | `datatypes` | Experimental | v0.11.3 | 泛型 JSON 列类型（新包），不承诺兼容 |
-| `tenant` | Experimental | v0.15.0 | 多租户强制谓词注入（新包），不承诺兼容 |
+| `tenant` | Experimental | v0.20.0 | 多租户强制谓词注入（新包），不承诺兼容（v0.20.0 缺租户 fail-closed：FromContext 返回 ok，回调报 ErrNoTenant） |
 | `internal/sqlident` | Experimental | v0.11.14 | internal 白名单正则单源，外部不可 import |
 | `internal/sqltext` | Experimental | v0.11.14 | internal 顶层切分单源，外部不可 import |
 
@@ -85,11 +85,11 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
   v0.16.2 DateBucket MySQL 统一返回文本；v0.17.0 仅 additive。⇒ 承诺自
   **v0.17.0**（最后行为变更的下一发布版）起算。
 - **crud**：2 个消费仓 / 12 个生产 import 文件（`oekit/data` 9 +
-  `oekit/hertz/crudh` 3），本仓消费面最大。最后已公告 breaking 为 **v0.11.12**
-  （#154 标识符白名单 fail-closed：多字段 order 串等此前裸内插形态整条丢弃；
-  #155 Page 入口归一）；v0.11.15 #196 Omit 收口属 #154 契约的信号面收敛、
-  v0.13.0 溢出回退属向已声明口径收敛的修复、v0.17.0 事务感知钩子为 additive。
-  ⇒ 承诺自 **v0.11.13** 起算。
+  `oekit/hertz/crudh` 3），本仓消费面最大。破坏史含 v0.11.12（#154 标识符
+  白名单 fail-closed、#155 Page 入口归一）、v0.20.0 BREAKING（删除旧非事务
+  钩子 `SetBeforeUpdate`/`SetAfterUpdate`/`SetBeforeDelete`/`SetAfterDelete`
+  及双执行顺序，删除 `WithNotFoundErr`；仅保留 `Set*Tx` 事务感知钩子与
+  `WithErrMapper` 唯一错误映射入口）。⇒ 承诺自 **v0.20.0** 起算。
 - **gormrepo**：1 个消费仓 / 1 个生产 import 文件（`oekit/data`：gormrepo/shell.go）。
   最后已公告 breaking 为 **v0.6.0**（主键泛型化 `ID comparable`）；#194/#195
   （v0.11.15）与 BatchCreate 事务化（v0.17.0）均属向文档已声明语义收敛的修复。
@@ -104,8 +104,10 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 - **postgresdrv**：oekit 工作区生产消费 0 仓 / 0 文件（仓内测试自用不计），
   #374 新落地 ⇒ **Experimental**，`since` 记首次落地发布版 v0.18.0。
 - **scoper / datatypes / tenant**：scoper 与 tenant 为 0 消费仓 / 0 文件 ⇒
-  **Experimental**（scoper 自落地无已公告 breaking，`since` 记 v0.11.3；tenant
-  为 v0.15.0 新包，`since` 记 v0.15.0）；datatypes 有 1 个消费仓（`oekit/data`）
+  **Experimental**（scoper 自落地无已公告 breaking，`since` 记 v0.11.3；
+  tenant v0.20.0 BREAKING：缺租户由隐式 Default 改 fail-closed，`FromContext`
+  返回 `(string, bool)` 并新增 `Lookup`，回调无租户且未 `WithoutScope` 报
+  `ErrNoTenant`，`since` 记 v0.20.0）；datatypes 有 1 个消费仓（`oekit/data`）
   但 v0.11.3 新落地、判据成熟度低，按「新包默认 Experimental」定级，`since`
   记 v0.11.3——有真实下游且一个 minor 线无破坏，是下一个 Stable 晋升候选。
 - **internal/sqlident / internal/sqltext**：`internal/` 包编译期即禁止模块外

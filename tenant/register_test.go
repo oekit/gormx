@@ -4,6 +4,7 @@ package tenant
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -40,8 +41,9 @@ func openDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-// TestRegisterForcesTenantPredicate 三租户隔离实查：acme 只见己行、无声明落
-// Default 桶、WithoutScope 见全部。
+// TestRegisterForcesTenantPredicate 租户隔离实查：acme 只见己行、无声明
+// 查询 fail-closed 报 ErrNoTenant、显式 Default 桶才落 default 桶、
+// WithoutScope 见全部。
 func TestRegisterForcesTenantPredicate(t *testing.T) {
 	db := openDB(t)
 	if err := Register(db); err != nil {
@@ -67,9 +69,14 @@ func TestRegisterForcesTenantPredicate(t *testing.T) {
 		t.Fatalf("acme 应见 2 行, got %d", len(acme))
 	}
 
-	// 无声明 → Default 桶（零行）：fail-closed 为「无声明=默认租户」而非全可见。
+	// 无声明 → fail-closed：回调直接报 ErrNoTenant，不静默回落 Default 桶。
 	var def []tenantRow
-	if err := db.WithContext(ctx).Find(&def).Error; err != nil {
+	if err := db.WithContext(ctx).Find(&def).Error; !errors.Is(err, ErrNoTenant) {
+		t.Fatalf("无租户声明查询应报 ErrNoTenant, got %v", err)
+	}
+
+	// 显式声明 Default 桶才查 default 桶（零行，数据都在 acme/globex）。
+	if err := db.WithContext(NewContext(ctx, "")).Find(&def).Error; err != nil {
 		t.Fatal(err)
 	}
 	if len(def) != 0 {
@@ -148,13 +155,14 @@ func TestRegisterSoftDeletePredicate(t *testing.T) {
 	}
 }
 
-// TestRegisterSkipsGlobalTables 无租户列的全局表：注入与回填都不影响。
+// TestRegisterSkipsGlobalTables 无租户列的全局表：注入与回填都不影响，
+// 且无租户声明的 ctx 下仍可正常读写（不触发 ErrNoTenant）。
 func TestRegisterSkipsGlobalTables(t *testing.T) {
 	db := openDB(t)
 	if err := Register(db); err != nil {
 		t.Fatal(err)
 	}
-	ctx := NewContext(context.Background(), "acme")
+	ctx := context.Background()
 	if err := db.WithContext(ctx).Create(&globalRow{Name: "g"}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -164,6 +172,67 @@ func TestRegisterSkipsGlobalTables(t *testing.T) {
 	}
 	if len(got) != 1 {
 		t.Fatalf("全局表应正常读写, got %d", len(got))
+	}
+}
+
+// TestRegisterFailClosedMissingTenant 无租户声明的 Query/Update/Delete/Create
+// 全部 fail-closed 报 ErrNoTenant（含实体显式写 tenant_id 的 Create——须
+// WithoutScope 才算显式逃生）；WithoutScope 下 Create 照常。
+func TestRegisterFailClosedMissingTenant(t *testing.T) {
+	db := openDB(t)
+	if err := Register(db); err != nil {
+		t.Fatal(err)
+	}
+	seedCtx := NewContext(context.Background(), "acme")
+	if err := db.WithContext(seedCtx).Create(&tenantRow{ID: 1, TenantID: "acme", Note: "n"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	missing := context.Background()
+
+	var rows []tenantRow
+	if err := db.WithContext(missing).Find(&rows).Error; !errors.Is(err, ErrNoTenant) {
+		t.Fatalf("Query 缺租户应报 ErrNoTenant, got %v", err)
+	}
+	if err := db.WithContext(missing).Model(&tenantRow{}).Where("id = ?", 1).Update("note", "x").Error; !errors.Is(err, ErrNoTenant) {
+		t.Fatalf("Update 缺租户应报 ErrNoTenant, got %v", err)
+	}
+	if err := db.WithContext(missing).Where("id = ?", 1).Delete(&tenantRow{}).Error; !errors.Is(err, ErrNoTenant) {
+		t.Fatalf("Delete 缺租户应报 ErrNoTenant, got %v", err)
+	}
+	if err := db.WithContext(missing).Create(&tenantRow{ID: 2, Note: "backfill"}).Error; !errors.Is(err, ErrNoTenant) {
+		t.Fatalf("Create（回填路径）缺租户应报 ErrNoTenant, got %v", err)
+	}
+	if err := db.WithContext(missing).Create(&tenantRow{ID: 3, TenantID: "globex", Note: "explicit"}).Error; !errors.Is(err, ErrNoTenant) {
+		t.Fatalf("Create（显式 tenant_id）缺租户应报 ErrNoTenant, got %v", err)
+	}
+
+	// WithoutScope 逃生门：无租户声明可读写。
+	if err := db.WithContext(WithoutScope(missing)).Create(&tenantRow{ID: 4, TenantID: "globex", Note: "esc"}).Error; err != nil {
+		t.Fatalf("WithoutScope Create 应放行: %v", err)
+	}
+	var count int64
+	if err := db.WithContext(WithoutScope(missing)).Model(&tenantRow{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("WithoutScope 行数=%d, want 2（种子 + 逃生门创建）", count)
+	}
+}
+
+// TestLookupFromContextNoDefault：FromContext/Lookup 缺租户返回 ("", false)，
+// 显式租户与显式 Default 桶均 ok=true。
+func TestLookupFromContextNoDefault(t *testing.T) {
+	if id, ok := FromContext(context.Background()); ok || id != "" {
+		t.Fatalf("缺租户 FromContext = (%q,%v), want (\"\",false)", id, ok)
+	}
+	if id, ok := Lookup(nil); ok || id != "" { //nolint:staticcheck // SA1012：nil ctx 正是本测试点
+		t.Fatalf("nil ctx Lookup = (%q,%v), want (\"\",false)", id, ok)
+	}
+	if id, ok := FromContext(NewContext(context.Background(), " acme ")); !ok || id != "acme" {
+		t.Fatalf("显式租户 FromContext = (%q,%v), want (\"acme\",true)", id, ok)
+	}
+	if id, ok := Lookup(NewContext(context.Background(), "")); !ok || id != Default {
+		t.Fatalf("显式空串 Lookup = (%q,%v), want (%q,true)", id, ok, Default)
 	}
 }
 

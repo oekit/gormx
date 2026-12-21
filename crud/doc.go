@@ -28,8 +28,8 @@
 // # 错误映射
 //
 // not-found 对外默认 BizCode=404 的 BizError（Cause 链保留 ErrNotFound）；
-// 消费方经 WithErrMapper / WithNotFoundErr 把 not-found / duplicate 等映射进
-// 自有码表（含哨兵 error 形态），内部判定路径不变（errors.Is(err, ErrNotFound)）。
+// 消费方经 WithErrMapper 把 not-found / duplicate 等映射进自有码表（含哨兵
+// error 形态），内部判定路径不变（errors.Is(err, ErrNotFound)）。
 //
 // # 用法
 //
@@ -57,8 +57,9 @@
 //
 // 实现 Repository[T, ID] 接口（可选实现 TxRepository[T, ID] 解锁 BaseService.Update
 // 的"事务 + 行锁读"并发语义与 BaseService.Delete 的"钩子与删除同事务回滚"语义；
-// 需要在事务内做 DB I/O 的钩子请使用 SetBeforeUpdateTx / SetAfterUpdateTx /
-// SetBeforeDeleteTx / SetAfterDeleteTx），Query 经 Spec() 物化为后端无关的 QuerySpec
+// 更新/删除钩子统一为事务感知的 SetBeforeUpdateTx / SetAfterUpdateTx /
+// SetBeforeDeleteTx / SetAfterDeleteTx，均带绑定当前事务的 txRepo），Query 经 Spec()
+// 物化为后端无关的 QuerySpec
 // （AND/OR 条件、排序、预加载、字段裁剪、分组、分页、悲观锁语义位），
 // 由实现方翻译为具体查询语句——参考 gormrepo 的 applySpec。
 // 生命周期: Stable

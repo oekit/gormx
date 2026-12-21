@@ -14,8 +14,8 @@ import (
 //
 // 判定与出口分离：Service 内部判定一律基于 errors.Is(err, ErrNotFound)
 // （不受错误映射影响）；对外形态默认包装为 BizCode=404 的 BizError
-// （Cause 链保留本哨兵，errors.Is 仍可判），可经 WithErrMapper /
-// WithNotFoundErr 替换为消费方码表/哨兵形态（如 40401、gorm.ErrRecordNotFound）。
+// （Cause 链保留本哨兵，errors.Is 仍可判），可经 WithErrMapper 替换为
+// 消费方码表/哨兵形态（如 40401、gorm.ErrRecordNotFound）。
 var ErrNotFound = errors.New("resource not found")
 
 // ErrDuplicateKey 是唯一键冲突的哨兵错误（gormx#181）：mysql 1062 /
@@ -45,30 +45,9 @@ type serviceConfig struct {
 // ServiceOption 配置 BaseService（命名对齐仓内硬规则，避免裸 Option）。
 type ServiceOption func(*serviceConfig)
 
-// WithNotFoundErr 把 **not-found** 对外错误固定替换为 err（消费方哨兵或
-// 自有码表 BizError，如 bizerrors.NewBizErrorWithStatus(40401, 404, "...")）。
-// 只替换 not-found（errors.Is(err, ErrNotFound) 命中）：duplicate 等其余
-// 错误**原样上抛**——旧实现无条件替换全部错误（mapErr 恒返回 err），唯一键
-// 冲突（duplicate/409 语义）被伪装成 not-found 404，gormx.IsUniqueViolation
-// 判据随之恒 false（#160）。duplicate 等非 not-found 错误的码表映射请用
-// WithErrMapper（契约见 crud/doc.go）。
-// err 为 nil 时视为不替换（维持默认 BizCode 404，绝不把 not-found 吞成 nil）。
-// 与 WithErrMapper 共用同一槽位，后设置者生效。
-func WithNotFoundErr(err error) ServiceOption {
-	return func(c *serviceConfig) {
-		c.mapErr = func(in error) error {
-			if errors.Is(in, ErrNotFound) {
-				return err
-			}
-			return in
-		}
-	}
-}
-
 // WithErrMapper 注入错误映射钩子：把 not-found / duplicate 等对外错误映射进
 // 消费方自有码表（含哨兵 error 形态），不改 crud 内部判定路径（内部仍按
-// errors.Is(err, ErrNotFound) 判 not-found）。
-// 与 WithNotFoundErr 共用同一槽位，后设置者生效。
+// errors.Is(err, ErrNotFound) 判 not-found）。这是唯一的错误映射入口。
 func WithErrMapper(fn ErrMapperFunc) ServiceOption {
 	return func(c *serviceConfig) { c.mapErr = fn }
 }
@@ -121,21 +100,16 @@ type BaseService[T any, ID comparable, CreateReq, UpdateReq any] struct {
 	// Hook 函数
 	beforeCreate   func(ctx context.Context, req *CreateReq, entity *T) error
 	afterCreate    func(ctx context.Context, entity *T) error
-	beforeUpdate   func(ctx context.Context, id ID, req *UpdateReq, entity *T) error
 	beforeUpdateTx func(ctx context.Context, id ID, req *UpdateReq, entity *T, txRepo Repository[T, ID]) error
-	afterUpdate    func(ctx context.Context, entity *T) error
 	afterUpdateTx  func(ctx context.Context, entity *T, txRepo Repository[T, ID]) error
-	beforeDelete   func(ctx context.Context, id ID) error
 	beforeDeleteTx func(ctx context.Context, id ID, txRepo Repository[T, ID]) error
-	afterDelete    func(ctx context.Context, id ID) error
 	afterDeleteTx  func(ctx context.Context, id ID, txRepo Repository[T, ID]) error
 	toEntity       func(req *CreateReq) *T
 	updateEntity   func(entity *T, req *UpdateReq)
 }
 
 // NewBaseService 创建通用 Service 实例。
-// opts 配置 not-found 错误映射（WithNotFoundErr / WithErrMapper）与
-// no-op 更新口径（WithNoOpUpdateAsNotFound）。
+// opts 配置错误映射（WithErrMapper）与 no-op 更新口径（WithNoOpUpdateAsNotFound）。
 // 存量 int64 主键调用点迁移：NewBaseService[T, CreateReq, UpdateReq] →
 // NewBaseService[T, int64, CreateReq, UpdateReq]。
 func NewBaseService[T any, ID comparable, CreateReq, UpdateReq any](repo Repository[T, ID], opts ...ServiceOption) *BaseService[T, ID, CreateReq, UpdateReq] {
@@ -211,118 +185,45 @@ func (s *BaseService[T, ID, C, U]) SetAfterCreate(fn func(ctx context.Context, e
 	return s
 }
 
-// SetBeforeUpdate 设置更新前 Hook。
-//
-// ⚠️ 事务路径警示（gormx#344）：当仓储实现 [TxRepository] 时，本钩子在
-// RunInTx 事务内部执行，但旧签名拿不到事务句柄。**禁止**在其中通过外部仓储或
-// 外部 *gorm.DB 触碰数据库——读同行会经 MVCC 拿到已提交旧值，写同行会等待
-// 当前事务持有的 FOR UPDATE 行锁造成自阻塞（MySQL 挂满锁等待超时，PostgreSQL
-// 默认 lock_timeout=0 下无界挂死并耗尽连接池），写他行会在事务外独立连接
-// 立即提交而不随主事务回滚。
-//
-// 纯内存校验 / 无 DB I/O 场景可继续使用本钩子；需要在事务内执行 DB I/O 请
-// 改用 [BaseService.SetBeforeUpdateTx]。与 SetBeforeUpdateTx 同时设置时，
-// 先执行 beforeUpdate，再执行 beforeUpdateTx。
-func (s *BaseService[T, ID, C, U]) SetBeforeUpdate(fn func(ctx context.Context, id ID, req *U, entity *T) error) *BaseService[T, ID, C, U] {
-	s.beforeUpdate = fn
-	return s
-}
-
-// SetBeforeUpdateTx 设置事务感知的更新前 Hook（gormx#344）。
+// SetBeforeUpdateTx 设置事务感知的更新前 Hook（唯一的更新前 Hook）。
 //
 // txRepo 参数契约：当仓储实现 [TxRepository] 时，txRepo 是绑定到当前事务的
 // 仓储视图——经 txRepo 的读写与本条 Update 共享同一事务、不会自阻塞，且钩子
 // 或后续写入返回错误时整事务一并回滚；当仓储不支持 [TxRepository] 时，txRepo
-// 回退为当前无事务仓储实例。
-// 与 [BaseService.SetBeforeUpdate] 同时设置时，先执行 beforeUpdate，再执行
-// beforeUpdateTx。
+// 回退为当前无事务仓储实例。纯内存校验同样可用本钩子（忽略 txRepo 即可）。
 func (s *BaseService[T, ID, C, U]) SetBeforeUpdateTx(fn func(ctx context.Context, id ID, req *U, entity *T, txRepo Repository[T, ID]) error) *BaseService[T, ID, C, U] {
 	s.beforeUpdateTx = fn
 	return s
 }
 
-// SetAfterUpdate 设置更新后 Hook。
-//
-// ⚠️ 事务路径警示（gormx#344）：当仓储实现 [TxRepository] 时，本钩子在
-// RunInTx 事务内部执行，但旧签名拿不到事务句柄。**禁止**在其中通过外部仓储或
-// 外部 *gorm.DB 触碰数据库——读同行会拿到已提交旧值，写同行会等待当前事务
-// 持有的行锁造成自阻塞（PostgreSQL 默认 lock_timeout=0 下无限等待），写他行
-// 会在事务外独立提交、主事务回滚时不随回滚。
-//
-// 纯内存处理 / 无 DB I/O 场景可继续使用本钩子；需要在事务内执行 DB I/O 请
-// 改用 [BaseService.SetAfterUpdateTx]；需要在事务提交后发外部通知、事件或
-// 缓存失效的动作，应在 Update 成功返回后执行（不放在事务钩子内）。
-// 与 SetAfterUpdateTx 同时设置时，先执行 afterUpdate，再执行 afterUpdateTx。
-func (s *BaseService[T, ID, C, U]) SetAfterUpdate(fn func(ctx context.Context, entity *T) error) *BaseService[T, ID, C, U] {
-	s.afterUpdate = fn
-	return s
-}
-
-// SetAfterUpdateTx 设置事务感知的更新后 Hook（gormx#344）。
+// SetAfterUpdateTx 设置事务感知的更新后 Hook（唯一的更新后 Hook）。
 //
 // txRepo 参数契约：当仓储实现 [TxRepository] 时，txRepo 是绑定到当前事务的
 // 仓储视图——经 txRepo.GetByID 可读到刚更新的新值，经 txRepo 写同行不阻塞，
 // 且钩子返回错误时原更新与钩子内通过 txRepo 所做写入一并回滚；当仓储不支持
-// [TxRepository] 时，txRepo 回退为当前无事务仓储实例。
-// 与 [BaseService.SetAfterUpdate] 同时设置时，先执行 afterUpdate，再执行
-// afterUpdateTx。
+// [TxRepository] 时，txRepo 回退为当前无事务仓储实例。需要在事务提交后发外部
+// 通知、事件或缓存失效的动作，应在 Update 成功返回后执行（不放在事务钩子内）。
 func (s *BaseService[T, ID, C, U]) SetAfterUpdateTx(fn func(ctx context.Context, entity *T, txRepo Repository[T, ID]) error) *BaseService[T, ID, C, U] {
 	s.afterUpdateTx = fn
 	return s
 }
 
-// SetBeforeDelete 设置删除前 Hook。
-//
-// ⚠️ 事务路径警示（gormx#343 / #344）：当仓储实现 [TxRepository] 时，本钩子
-// 在 RunInTx 事务内部执行，但旧签名拿不到事务句柄。**禁止**在其中通过外部
-// 仓储或外部 *gorm.DB 触碰数据库——写他行不随回滚，读写同行与事务隔离状态
-// 不一致或阻塞。
-//
-// 纯内存校验 / 无 DB I/O 场景可继续使用本钩子；需要在事务内执行 DB I/O 请
-// 改用 [BaseService.SetBeforeDeleteTx]。与 SetBeforeDeleteTx 同时设置时，
-// 先执行 beforeDelete，再执行 beforeDeleteTx。
-func (s *BaseService[T, ID, C, U]) SetBeforeDelete(fn func(ctx context.Context, id ID) error) *BaseService[T, ID, C, U] {
-	s.beforeDelete = fn
-	return s
-}
-
-// SetBeforeDeleteTx 设置事务感知的删除前 Hook（gormx#344）。
+// SetBeforeDeleteTx 设置事务感知的删除前 Hook（唯一的删除前 Hook）。
 //
 // txRepo 参数契约：当仓储实现 [TxRepository] 时，txRepo 是绑定到当前事务的
 // 仓储视图——钩子或后续删除失败时，钩子内经 txRepo 所做写入随整事务回滚；
 // 当仓储不支持 [TxRepository] 时，txRepo 回退为当前无事务仓储实例。
-// 与 [BaseService.SetBeforeDelete] 同时设置时，先执行 beforeDelete，再执行
-// beforeDeleteTx。
 func (s *BaseService[T, ID, C, U]) SetBeforeDeleteTx(fn func(ctx context.Context, id ID, txRepo Repository[T, ID]) error) *BaseService[T, ID, C, U] {
 	s.beforeDeleteTx = fn
 	return s
 }
 
-// SetAfterDelete 设置删除后 Hook。
-//
-// ⚠️ 事务路径警示（gormx#343 / #344）：当仓储实现 [TxRepository] 时，本钩子
-// 在 RunInTx 事务内部执行，钩子报错会回滚删除；但旧签名拿不到事务句柄。
-// **禁止**在其中通过外部仓储或外部 *gorm.DB 触碰数据库——读同行拿到删除前
-// 旧值，写同行会等待当前事务持有的行锁造成自阻塞（PostgreSQL 默认无界等待），
-// 写他行会在事务外独立提交、主事务回滚时不随回滚。
-//
-// 纯内存处理 / 无 DB I/O 场景可继续使用本钩子；需要在事务内执行 DB I/O 请
-// 改用 [BaseService.SetAfterDeleteTx]；需要在事务提交后发外部通知、事件或
-// 缓存失效的动作，应在 Delete 成功返回后执行（不放在事务钩子内）。
-// 与 SetAfterDeleteTx 同时设置时，先执行 afterDelete，再执行 afterDeleteTx。
-func (s *BaseService[T, ID, C, U]) SetAfterDelete(fn func(ctx context.Context, id ID) error) *BaseService[T, ID, C, U] {
-	s.afterDelete = fn
-	return s
-}
-
-// SetAfterDeleteTx 设置事务感知的删除后 Hook（gormx#344）。
+// SetAfterDeleteTx 设置事务感知的删除后 Hook（唯一的删除后 Hook）。
 //
 // txRepo 参数契约：当仓储实现 [TxRepository] 时，txRepo 是绑定到当前事务的
 // 仓储视图——经 txRepo.GetByID 可观测到目标行已删除（ErrNotFound），且钩子
 // 返回错误时目标行的删除与钩子内经 txRepo 所做写入整体回滚；当仓储不支持
 // [TxRepository] 时，txRepo 回退为当前无事务仓储实例。
-// 与 [BaseService.SetAfterDelete] 同时设置时，先执行 afterDelete，再执行
-// afterDeleteTx。
 func (s *BaseService[T, ID, C, U]) SetAfterDeleteTx(fn func(ctx context.Context, id ID, txRepo Repository[T, ID]) error) *BaseService[T, ID, C, U] {
 	s.afterDeleteTx = fn
 	return s
@@ -356,8 +257,8 @@ func (s *BaseService[T, ID, C, U]) Create(ctx context.Context, req *C) (*T, erro
 }
 
 // Get 根据 ID 获取记录。
-// 记录不存在 → not-found 对外错误（默认 BizCode=404，可经 WithErrMapper /
-// WithNotFoundErr 映射进消费方码表）。
+// 记录不存在 → not-found 对外错误（默认 BizCode=404，可经 WithErrMapper
+// 映射进消费方码表）。
 func (s *BaseService[T, ID, C, U]) Get(ctx context.Context, id ID) (*T, error) {
 	entity, err := s.repo.GetByID(ctx, id)
 	if err != nil {
@@ -433,14 +334,10 @@ func (s *BaseService[T, ID, C, U]) List(ctx context.Context, q *Query) (*PageRes
 // 约束对称）。
 //
 // 并发语义：repo 实现 [TxRepository] 时走"事务 + FOR UPDATE
-// 行锁读"，消除并发 Update 同一 id 的丢更新（lost update）；beforeUpdate /
-// afterUpdate 及其 Tx 变体钩子均在事务内执行——任一步失败整体回滚，不再出现
-// "钩子报错但写已提交"。仓储不支持事务能力时回退为无锁读-改-写（原语义）。
-//
-// ⚠️ 钩子 DB I/O 警示（gormx#344）：事务路径下旧签名钩子（SetBeforeUpdate /
-// SetAfterUpdate）拿不到事务句柄，禁止在其中通过外部仓储/*gorm.DB 触碰数据库
-// （读得旧值、写同行自阻塞 PG 无界、写他行不随回滚）；事务内 DB I/O 一律使用
-// SetBeforeUpdateTx / SetAfterUpdateTx，提交后发外部通知/缓存失效请在 Update
+// 行锁读"，消除并发 Update 同一 id 的丢更新（lost update）；beforeUpdateTx /
+// afterUpdateTx 钩子均在事务内执行并拿到事务仓储句柄——任一步失败整体回滚，
+// 不再出现"钩子报错但写已提交"。仓储不支持事务能力时回退为无锁读-改-写
+// （原语义），钩子收到无事务仓储实例。提交后发外部通知/缓存失效请在 Update
 // 成功返回后执行。
 func (s *BaseService[T, ID, C, U]) Update(ctx context.Context, id ID, req *U) (*T, error) {
 	if txRepo, ok := s.repo.(TxRepository[T, ID]); ok {
@@ -449,9 +346,9 @@ func (s *BaseService[T, ID, C, U]) Update(ctx context.Context, id ID, req *U) (*
 	return s.updateNoTx(ctx, id, req)
 }
 
-// applyUpdate 是 Update 两条路径共用的五步管线（#173 收敛单源，#344 透传事务仓储）：
-// 读行 → beforeUpdate / beforeUpdateTx → updateEntity 转换 → repo.Update
-// （含 no-op 口径）→ afterUpdate / afterUpdateTx。两条路径的差异只剩：
+// applyUpdate 是 Update 两条路径共用的管线（#173 收敛单源，#344 透传事务仓储）：
+// 读行 → beforeUpdateTx → updateEntity 转换 → repo.Update（含 no-op 口径）→
+// afterUpdateTx。两条路径的差异只剩：
 //
 //   - repo：事务路径传绑定同一事务的 txRepo，无事务路径传 s.repo；
 //   - load：事务路径传 GetByIDForUpdate（行锁读），无事务路径传 GetByID。
@@ -470,11 +367,6 @@ func (s *BaseService[T, ID, C, U]) applyUpdate(
 		return nil, err
 	}
 
-	if s.beforeUpdate != nil {
-		if hookErr := s.beforeUpdate(ctx, id, req, entity); hookErr != nil {
-			return nil, hookErr
-		}
-	}
 	if s.beforeUpdateTx != nil {
 		if hookErr := s.beforeUpdateTx(ctx, id, req, entity, repo); hookErr != nil {
 			return nil, hookErr
@@ -482,8 +374,8 @@ func (s *BaseService[T, ID, C, U]) applyUpdate(
 	}
 
 	// 回归修复：忘 SetUpdateEntity 时持久化层只会得到一次无变更的 Save，
-	// 必须显式报错而不是假成功。检查顺序两条路径一致（读行 → beforeUpdate
-	// → beforeUpdateTx → updateEntity）。
+	// 必须显式报错而不是假成功。检查顺序两条路径一致（读行 → beforeUpdateTx
+	// → updateEntity）。
 	if s.updateEntity == nil {
 		return nil, bizerrors.New("crud: updateEntity converter not set; call SetUpdateEntity before Update")
 	}
@@ -499,11 +391,6 @@ func (s *BaseService[T, ID, C, U]) applyUpdate(
 		return nil, fmt.Errorf("%w: id=%v", ErrNotFound, id)
 	}
 
-	if s.afterUpdate != nil {
-		if hookErr := s.afterUpdate(ctx, entity); hookErr != nil {
-			return nil, hookErr
-		}
-	}
 	if s.afterUpdateTx != nil {
 		if hookErr := s.afterUpdateTx(ctx, entity, repo); hookErr != nil {
 			return nil, hookErr
@@ -535,7 +422,7 @@ func (s *BaseService[T, ID, C, U]) updateInTx(ctx context.Context, txRepo TxRepo
 			func() (*T, error) { return lockRepo.GetByIDForUpdate(ctx, id) },
 		)
 		if applyErr != nil {
-			return applyErr // 入事务：任一步失败整体回滚（含 afterUpdate / afterUpdateTx 钩子）
+			return applyErr // 入事务：任一步失败整体回滚（含 afterUpdateTx 钩子）
 		}
 		result = entity
 		return nil
@@ -561,21 +448,15 @@ func (s *BaseService[T, ID, C, U]) updateNoTx(ctx context.Context, id ID, req *U
 
 // Delete 删除记录。
 // found 语义：DELETE 的 RowsAffected 无 no-op 歧义（0 行 = 确实无行），
-// 记录不存在时返回 not-found 对外错误（默认 BizCode=404，可经 WithErrMapper /
-// WithNotFoundErr 映射），不再对不存在的记录静默成功；afterDelete /
-// afterDeleteTx 只在实际删除后执行。
+// 记录不存在时返回 not-found 对外错误（默认 BizCode=404，可经 WithErrMapper
+// 映射），不再对不存在的记录静默成功；afterDeleteTx 只在实际删除后执行。
 //
 // 事务语义（gormx#343）：与 Update 对称——repo 实现 [TxRepository] 时走
-// deleteInTx，将 beforeDelete / beforeDeleteTx → repo.Delete → rows==0 判
-// ErrNotFound → afterDelete / afterDeleteTx 整条管线包入 RunInTx，任一步
-// 失败整体回滚（不再出现"afterDelete 报错但行已删除提交，重试撞 404"）。
-// 仓储不支持 [TxRepository] 时回退为无事务原路径（deleteNoTx）。
-//
-// ⚠️ 钩子 DB I/O 警示（gormx#344）：事务路径下旧签名钩子（SetBeforeDelete /
-// SetAfterDelete）拿不到事务句柄，禁止在其中通过外部仓储/*gorm.DB 触碰数据库
-// （读得旧值、写同行自阻塞 PG 无界、写他行不随回滚）；事务内 DB I/O 一律使用
-// SetBeforeDeleteTx / SetAfterDeleteTx，提交后发外部通知/缓存失效请在 Delete
-// 成功返回后执行。
+// deleteInTx，将 beforeDeleteTx → repo.Delete → rows==0 判 ErrNotFound →
+// afterDeleteTx 整条管线包入 RunInTx，任一步失败整体回滚（不再出现
+// "afterDeleteTx 报错但行已删除提交，重试撞 404"）。仓储不支持
+// [TxRepository] 时回退为无事务原路径（deleteNoTx）。提交后发外部通知/缓存
+// 失效请在 Delete 成功返回后执行。
 func (s *BaseService[T, ID, C, U]) Delete(ctx context.Context, id ID) error {
 	if txRepo, ok := s.repo.(TxRepository[T, ID]); ok {
 		return s.deleteInTx(ctx, txRepo, id)
@@ -584,19 +465,13 @@ func (s *BaseService[T, ID, C, U]) Delete(ctx context.Context, id ID) error {
 }
 
 // applyDelete 是 Delete 两条路径共用的执行管线（gormx#343 / #344，对齐 applyUpdate）：
-// beforeDelete → beforeDeleteTx → repo.Delete → rows==0 判 ErrNotFound →
-// afterDelete → afterDeleteTx。
+// beforeDeleteTx → repo.Delete → rows==0 判 ErrNotFound → afterDeleteTx。
 // 错误一律原样上抛，not-found / outErr 映射由调用方出口 updateOutErr 统一处理。
 func (s *BaseService[T, ID, C, U]) applyDelete(
 	ctx context.Context,
 	id ID,
 	repo Repository[T, ID],
 ) error {
-	if s.beforeDelete != nil {
-		if err := s.beforeDelete(ctx, id); err != nil {
-			return err
-		}
-	}
 	if s.beforeDeleteTx != nil {
 		if err := s.beforeDeleteTx(ctx, id, repo); err != nil {
 			return err
@@ -611,11 +486,6 @@ func (s *BaseService[T, ID, C, U]) applyDelete(
 		return fmt.Errorf("%w: id=%v", ErrNotFound, id)
 	}
 
-	if s.afterDelete != nil {
-		if hookErr := s.afterDelete(ctx, id); hookErr != nil {
-			return hookErr
-		}
-	}
 	if s.afterDeleteTx != nil {
 		if hookErr := s.afterDeleteTx(ctx, id, repo); hookErr != nil {
 			return hookErr

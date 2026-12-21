@@ -447,14 +447,14 @@ func TestBaseService_Update_NotFound(t *testing.T) {
 }
 
 // TestBaseService_Update_BeforeUpdateError covers the path where
-// the beforeUpdate hook errors before the repo.Update.
+// the beforeUpdateTx hook errors before the repo.Update.
 func TestBaseService_Update_BeforeUpdateError(t *testing.T) {
 	db := setupServiceTestDB(t)
 	repo := NewGormRepository[testUser, int64](db)
 	beforeErr := errors.New("validation failed")
 	svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
 		SetToEntity(func(r *userCreateReq) *testUser { return &testUser{Name: r.Name} }).
-		SetBeforeUpdate(func(_ context.Context, _ int64, _ *userUpdateReq, _ *testUser) error {
+		SetBeforeUpdateTx(func(_ context.Context, _ int64, _ *userUpdateReq, _ *testUser, _ crud.Repository[testUser, int64]) error {
 			return beforeErr
 		})
 
@@ -514,14 +514,14 @@ func TestBaseService_Delete_HappyPath(t *testing.T) {
 }
 
 // TestBaseService_Delete_BeforeDeleteError covers the path where
-// the beforeDelete hook errors.
+// the beforeDeleteTx hook errors.
 func TestBaseService_Delete_BeforeDeleteError(t *testing.T) {
 	db := setupServiceTestDB(t)
 	repo := NewGormRepository[testUser, int64](db)
 	beforeErr := errors.New("permission denied")
 	svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
 		SetToEntity(func(r *userCreateReq) *testUser { return &testUser{Name: r.Name} }).
-		SetBeforeDelete(func(_ context.Context, _ int64) error {
+		SetBeforeDeleteTx(func(_ context.Context, _ int64, _ crud.Repository[testUser, int64]) error {
 			return beforeErr
 		})
 
@@ -536,14 +536,14 @@ func TestBaseService_Delete_BeforeDeleteError(t *testing.T) {
 }
 
 // TestBaseService_Delete_AfterDeleteError covers the path where
-// the afterDelete hook errors AFTER the repo.Delete.
+// the afterDeleteTx hook errors AFTER the repo.Delete.
 func TestBaseService_Delete_AfterDeleteError(t *testing.T) {
 	db := setupServiceTestDB(t)
 	repo := NewGormRepository[testUser, int64](db)
 	afterErr := errors.New("audit log failed")
 	svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
 		SetToEntity(func(r *userCreateReq) *testUser { return &testUser{Name: r.Name} }).
-		SetAfterDelete(func(_ context.Context, _ int64) error {
+		SetAfterDeleteTx(func(_ context.Context, _ int64, _ crud.Repository[testUser, int64]) error {
 			return afterErr
 		})
 
@@ -554,13 +554,13 @@ func TestBaseService_Delete_AfterDeleteError(t *testing.T) {
 }
 
 // TestBaseService_Delete_NotFound（#60）：记录不存在 → not-found（默认 404），
-// 不再静默成功；afterDelete 只在实际删除后执行。
+// 不再静默成功；afterDeleteTx 只在实际删除后执行。
 func TestBaseService_Delete_NotFound(t *testing.T) {
 	db := setupServiceTestDB(t)
 	repo := NewGormRepository[testUser, int64](db)
 	afterRan := false
 	svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
-		SetAfterDelete(func(_ context.Context, _ int64) error {
+		SetAfterDeleteTx(func(_ context.Context, _ int64, _ crud.Repository[testUser, int64]) error {
 			afterRan = true
 			return nil
 		})
@@ -677,13 +677,18 @@ func TestBaseService_Update_AuditColumnWithSelectWhitelist(t *testing.T) {
 	}
 }
 
-// TestBaseService_WithNotFoundErr_Integration（#62）：消费方码表（40401 类）
-// 经 WithNotFoundErr 直通，不再需要逐处哨兵/错误码翻译。
-func TestBaseService_WithNotFoundErr_Integration(t *testing.T) {
+// TestBaseService_WithErrMapper_Integration（#62）：消费方码表（40401 类）
+// 经 WithErrMapper 直通，不再需要逐处哨兵/错误码翻译。
+func TestBaseService_WithErrMapper_Integration(t *testing.T) {
 	db := setupServiceTestDB(t)
 	repo := NewGormRepository[testUser, int64](db)
 	svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo,
-		crud.WithNotFoundErr(bizerrors.NewBizErrorWithStatus(40401, 404, "user not found")),
+		crud.WithErrMapper(func(err error) error {
+			if errors.Is(err, crud.ErrNotFound) {
+				return bizerrors.NewBizErrorWithStatus(40401, 404, "user not found")
+			}
+			return err
+		}),
 	)
 
 	_, err := svc.Get(context.Background(), 9999)
@@ -696,19 +701,23 @@ func TestBaseService_WithNotFoundErr_Integration(t *testing.T) {
 	}
 }
 
-// TestBaseService_WithNotFoundErr_DuplicateStaysDuplicate 回归（#160）：
-// 装配 WithNotFoundErr 后，唯一键冲突必须保持 duplicate 语义——不得被替换成
-// not-found 404，且 gormx.IsUniqueViolation 判定仍为 true。旧实现无条件替换
-// 全部错误 ⇒ 唯一键冲突被伪装成 40401 not-found，错误文案与类型双双丢失、
-// IsUniqueViolation 恒 false（消费方连「这是重复键」都判不出来）。
-func TestBaseService_WithNotFoundErr_DuplicateStaysDuplicate(t *testing.T) {
+// TestBaseService_WithErrMapper_DuplicateStaysDuplicate 回归（#160）：
+// 装配只替换 not-found 的 WithErrMapper 后，唯一键冲突必须保持 duplicate
+// 语义——不得被替换成 not-found 404，且 gormx.IsUniqueViolation 判定仍为
+// true。
+func TestBaseService_WithErrMapper_DuplicateStaysDuplicate(t *testing.T) {
 	db := setupServiceTestDB(t)
 	if err := db.Exec("CREATE UNIQUE INDEX ux_test_users_email ON test_users(email)").Error; err != nil {
 		t.Fatalf("create unique index: %v", err)
 	}
 	repo := NewGormRepository[testUser, int64](db)
 	svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo,
-		crud.WithNotFoundErr(bizerrors.NewBizErrorWithStatus(40401, 404, "user not found")),
+		crud.WithErrMapper(func(err error) error {
+			if errors.Is(err, crud.ErrNotFound) {
+				return bizerrors.NewBizErrorWithStatus(40401, 404, "user not found")
+			}
+			return err
+		}),
 	).SetToEntity(func(r *userCreateReq) *testUser {
 		return &testUser{Name: r.Name, Age: r.Age, Email: r.Email}
 	})
@@ -726,7 +735,7 @@ func TestBaseService_WithNotFoundErr_DuplicateStaysDuplicate(t *testing.T) {
 	}
 	var be *bizerrors.BizError
 	if errors.As(err, &be) {
-		t.Errorf("duplicate 不得被 WithNotFoundErr 换成 not-found BizError，got %v", err)
+		t.Errorf("duplicate 不得被映射器换成 not-found BizError，got %v", err)
 	}
 
 	// 对照：not-found 路径仍被替换成消费方码表（只换 not-found 的另一半契约）
@@ -814,7 +823,7 @@ func TestBaseService_List_PagesPopulated(t *testing.T) {
 }
 
 // TestBaseService_Update_TxPath_AfterUpdateRollsBack 回归：
-// repo 实现 TxRepository 时 Update 走"事务 + 行锁读"。afterUpdate 钩子失败
+// repo 实现 TxRepository 时 Update 走"事务 + 行锁读"。afterUpdateTx 钩子失败
 // 必须整体回滚——钩子不得在提交后执行，避免"钩子报错但写已提交"误导调用方。
 func TestBaseService_Update_TxPath_AfterUpdateRollsBack(t *testing.T) {
 	db := setupServiceTestDB(t)
@@ -829,7 +838,7 @@ func TestBaseService_Update_TxPath_AfterUpdateRollsBack(t *testing.T) {
 		SetUpdateEntity(func(e *testUser, r *userUpdateReq) {
 			e.Name = r.Name
 		}).
-		SetAfterUpdate(func(ctx context.Context, e *testUser) error {
+		SetAfterUpdateTx(func(ctx context.Context, e *testUser, _ crud.Repository[testUser, int64]) error {
 			return afterErr
 		})
 
@@ -842,7 +851,7 @@ func TestBaseService_Update_TxPath_AfterUpdateRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Name != "before" {
-		t.Errorf("update must be rolled back when afterUpdate fails, got Name=%q", got.Name)
+		t.Errorf("update must be rolled back when afterUpdateTx fails, got Name=%q", got.Name)
 	}
 }
 
@@ -956,7 +965,7 @@ func TestBaseService_Delete_TxPath_AfterDeleteRollsBack(t *testing.T) {
 
 		afterErr := errors.New("after delete failed")
 		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](repo).
-			SetAfterDelete(func(_ context.Context, _ int64) error {
+			SetAfterDeleteTx(func(_ context.Context, _ int64, _ crud.Repository[testUser, int64]) error {
 				return afterErr
 			})
 
@@ -966,7 +975,7 @@ func TestBaseService_Delete_TxPath_AfterDeleteRollsBack(t *testing.T) {
 
 		got, err := repo.GetByID(ctx, seed.ID)
 		if err != nil {
-			t.Fatalf("afterDelete 报错后行必须仍在库中（事务回滚），GetByID err = %v", err)
+			t.Fatalf("afterDeleteTx 报错后行必须仍在库中（事务回滚），GetByID err = %v", err)
 		}
 		if got.Name != "keep-alive" {
 			t.Errorf("Name = %q, want keep-alive", got.Name)
@@ -983,7 +992,7 @@ func TestBaseService_Delete_TxPath_AfterDeleteRollsBack(t *testing.T) {
 
 		afterErr := errors.New("after delete no-tx failed")
 		svc := crud.NewBaseService[testUser, int64, userCreateReq, userUpdateReq](nonTxRepoWrapper{inner: repo}).
-			SetAfterDelete(func(_ context.Context, _ int64) error {
+			SetAfterDeleteTx(func(_ context.Context, _ int64, _ crud.Repository[testUser, int64]) error {
 				return afterErr
 			})
 
