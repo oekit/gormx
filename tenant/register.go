@@ -63,8 +63,10 @@ func WithCallbackPrefix(prefix string) RegisterOption {
 // 拒绝半注册状态启动。
 //
 // 注入面：Query/Update/Delete（表模型带租户列 ⇒ 谓词无条件注入；显式
-// WithoutScope(ctx) 跳过）；Create（tenant_id 零值从 ctx 回填，显式写入
-// 优先）。软删除谓词（deleted_at IS NULL）随软删除开关一并注入。
+// WithoutScope(ctx) 跳过；ctx 未声明租户且未 WithoutScope ⇒ 回调以
+// ErrNoTenant 失败，绝不静默回落 Default）；Create（tenant_id 零值从 ctx
+// 回填，显式写入优先；ctx 无租户同样 ErrNoTenant，除非 WithoutScope）。
+// 软删除谓词（deleted_at IS NULL）随软删除开关一并注入。
 func Register(db *gorm.DB, opts ...RegisterOption) error {
 	if db == nil {
 		return errors.New("gormx/tenant: Register 需要非 nil *gorm.DB")
@@ -89,8 +91,13 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		if tx.Statement.Schema.LookUpField(cfg.column) == nil {
 			return // 全局基础设施表：无租户列，不受影响
 		}
+		tenantID, ok := FromContext(tx.Statement.Context)
+		if !ok {
+			_ = tx.AddError(ErrNoTenant)
+			return
+		}
 		tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{
-			clause.Eq{Column: clause.Column{Name: cfg.column}, Value: FromContext(tx.Statement.Context)},
+			clause.Eq{Column: clause.Column{Name: cfg.column}, Value: tenantID},
 		}})
 		if cfg.softDelete && tx.Statement.Schema.LookUpField("deleted_at") != nil && !DeletedIncluded(tx.Statement.Context) {
 			tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{
@@ -116,12 +123,20 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		if f == nil {
 			return
 		}
+		if ScopeSkipped(tx.Statement.Context) {
+			return // 逃生门：不要求 ctx 租户，也不代填（显式写入原样保留）
+		}
+		tenantID, ok := FromContext(tx.Statement.Context)
+		if !ok {
+			_ = tx.AddError(ErrNoTenant)
+			return
+		}
 		if v, zero := f.ValueOf(tx.Statement.Context, tx.Statement.ReflectValue); !zero {
 			if s, ok := v.(string); ok && s != "" {
-				return // 显式写入租户优先（跨租户搬运等高级场景）
+				return // 显式写入租户优先（跨租户搬运等高级场景，ctx 仍需有租户）
 			}
 		}
-		tx.Statement.SetColumn(cfg.column, FromContext(tx.Statement.Context))
+		tx.Statement.SetColumn(cfg.column, tenantID)
 	}
 	if err := db.Callback().Create().Before("gorm:create").Register(cfg.callbackPrefix+":set", setTenant); err != nil {
 		return fmt.Errorf("gormx/tenant: 注册 Create 回调失败: %w", err)

@@ -2,19 +2,22 @@
 //
 // scoper（#102）是**调用侧逐查询**显式 Scopes(rule.Scope(...)) 的行级可见
 // 面；本包是**存储层强制注入**面：经 Register 挂上 GORM 回调后，谓词
-// tenant_id = tenant.FromContext(ctx) 进每个 Query/Update/Delete——新查询
-// 漏挂从「安全事故」变「不可能」。安全级谓词不能靠每个调用点记得挂。
+// tenant_id = tenant.Lookup(ctx) 进每个 Query/Update/Delete——新查询漏挂
+// 从「安全事故」变「不可能」。安全级谓词不能靠每个调用点记得挂。
 //
 // 机制要点（提出方 argus v8.0.0 生产实证，50+ 仓轮询/多租户任务流水在役）：
 //
 //   - 表模型带 tenant_id 列 ⇒ 谓词无条件注入；无该列（全局基础设施表）
 //     不受影响——零声明接入，存量全局表不用改；
-//   - 无租户声明（ctx 未写入）⇒ Default 桶：fail-closed 方向是「无声明 =
-//     默认租户」而非「无声明 = 全可见」；
+//   - 无租户声明（ctx 未写入且未 WithContext(WithoutScope(...))）⇒ 回调
+//     直接以 ErrNoTenant 失败（fail-closed：缺声明拒绝执行，绝不静默落入
+//     Default 桶或全可见）；显式租户桶用 NewContext(ctx, Default) /
+//     NewContext(ctx, "") 声明；
 //   - 显式逃生门 WithoutScope（跨租户对账/清理，调用方注释写明理由）；
 //   - 软删除谓词同事注入：表带 deleted_at 列且 ctx 未 WithDeleted ⇒
 //     deleted_at IS NULL；逃生门 WithDeleted 供清理/恢复/取证面；
-//   - Create 回填：tenant_id 零值时从 ctx 归一值回填，显式写入优先；
+//   - Create 回填：tenant_id 零值时从 ctx 归一值回填，显式写入优先（显式
+//     写入同样要求 ctx 有租户，否则须 WithoutScope）；
 //   - 注册 fail-loud：回调重名/失败即返回 error——回调缺失 = 租户隔离
 //     静默失效，必须拒绝半注册状态启动；
 //   - Raw/Exec 裸 SQL 不经过回调：裸 SQL 站点的租户条件须手工拼（与
@@ -25,12 +28,19 @@ package tenant
 
 import (
 	"context"
+	"errors"
 	"strings"
 )
 
-// Default 缺省租户：未声明租户的一切主体（存量数据行、无租户声明的调用、
-// 内部执行路径）都归入本租户。ID 显式字符串而非空串——空串在 SQL 谓词与
-// 缓存键拼接里语义含混（NULL/”/missing 三态），显式 "default" 单态可判。
+// ErrNoTenant 租户列在场但 ctx 未声明租户（且未 WithoutScope）时，回调以
+// 本哨兵失败（fail-closed）。调用方应 WithContext(NewContext(ctx, tenantID))，
+// 或对跨租户控制面操作显式 WithContext(WithoutScope(ctx))。
+var ErrNoTenant = errors.New("gormx/tenant: context has no tenant (use tenant.NewContext or tenant.WithoutScope)")
+
+// Default 显式缺省租户桶：仅由 NewContext(ctx, Default) / NewContext(ctx, "")
+// 显式选择，不再作为「未声明租户」的隐式回落值。ID 显式字符串而非空串——
+// 空串在 SQL 谓词与缓存键拼接里语义含混（NULL/”/missing 三态），显式
+// "default" 单态可判。
 const Default = "default"
 
 // ctxKey 租户 ctx 键（私有类型防跨包键碰撞）。
@@ -45,6 +55,8 @@ type includeDeletedKey struct{}
 
 // Normalize 租户 ID 归一：空/纯空白 → Default；其余去空白原样返回。
 // 唯一归一出口——存储谓词、缓存键前缀、审计字段全走它，杜绝三态漂移。
+// 注意：归一只作用于显式传入的 id；ctx 未声明租户不会调用本函数回退，
+// 而是以 ErrNoTenant fail-closed。
 func Normalize(id string) string {
 	if t := strings.TrimSpace(id); t != "" {
 		return t
@@ -52,20 +64,28 @@ func Normalize(id string) string {
 	return Default
 }
 
-// NewContext 把租户写入 ctx（写入前归一）。
+// NewContext 把租户写入 ctx（写入前归一；空串显式落入 Default 桶）。
 func NewContext(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, ctxKey{}, Normalize(id))
 }
 
-// FromContext 从 ctx 取租户 ID；未写入（内部路径/旧调用）→ Default。
-func FromContext(ctx context.Context) string {
+// Lookup 从 ctx 取租户 ID，不做 Default 回落：未写入（或空值）返回
+// ("", false)。回调据此 fail-closed 报 ErrNoTenant。
+func Lookup(ctx context.Context) (string, bool) {
 	if ctx == nil {
-		return Default
+		return "", false
 	}
-	if v, ok := ctx.Value(ctxKey{}).(string); ok && v != "" {
-		return v
+	v, ok := ctx.Value(ctxKey{}).(string)
+	if !ok || v == "" {
+		return "", false
 	}
-	return Default
+	return v, true
+}
+
+// FromContext 从 ctx 取租户 ID；未写入返回 ("", false)——不再静默回落
+// Default。与 Lookup 同义，保留本名供调用方显式判 ok。
+func FromContext(ctx context.Context) (string, bool) {
+	return Lookup(ctx)
 }
 
 // WithoutScope 标记 ctx 为「跳过租户谓词注入」（逃生门；调用方须在注释里

@@ -179,24 +179,24 @@ func TestBaseService_Update_TxPath_NoOpPolicy(t *testing.T) {
 func TestBaseService_Delete_FoundSemantics(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("确实无行 → not-found，afterDelete 不执行", func(t *testing.T) {
+	t.Run("确实无行 → not-found，afterDeleteTx 不执行", func(t *testing.T) {
 		afterRan := false
 		svc := newStubService(&stubRepo{delRows: 0}).
-			SetAfterDelete(func(_ context.Context, _ int64) error {
+			SetAfterDeleteTx(func(_ context.Context, _ int64, _ Repository[stubEntity, int64]) error {
 				afterRan = true
 				return nil
 			})
 		err := svc.Delete(ctx, 9)
 		assertNotFound(t, err)
 		if afterRan {
-			t.Error("afterDelete 不应在删除 0 行时执行")
+			t.Error("afterDeleteTx 不应在删除 0 行时执行")
 		}
 	})
 
-	t.Run("实际删除 → 成功，afterDelete 执行", func(t *testing.T) {
+	t.Run("实际删除 → 成功，afterDeleteTx 执行", func(t *testing.T) {
 		afterRan := false
 		svc := newStubService(&stubRepo{delRows: 1}).
-			SetAfterDelete(func(_ context.Context, _ int64) error {
+			SetAfterDeleteTx(func(_ context.Context, _ int64, _ Repository[stubEntity, int64]) error {
 				afterRan = true
 				return nil
 			})
@@ -204,7 +204,7 @@ func TestBaseService_Delete_FoundSemantics(t *testing.T) {
 			t.Fatalf("Delete: %v", err)
 		}
 		if !afterRan {
-			t.Error("afterDelete 应在实际删除后执行")
+			t.Error("afterDeleteTx 应在实际删除后执行")
 		}
 	})
 }
@@ -254,18 +254,28 @@ func TestBaseService_NotFoundErrMapping(t *testing.T) {
 	notFound := fmt.Errorf("%w: id=9", ErrNotFound)
 	ctx := context.Background()
 
-	t.Run("WithNotFoundErr：对外固定替换为指定错误", func(t *testing.T) {
+	// 只换 not-found 的映射器（WithErrMapper 是唯一错误映射入口）。
+	notFoundOnly := func(mapped error) ErrMapperFunc {
+		return func(err error) error {
+			if errors.Is(err, ErrNotFound) {
+				return mapped
+			}
+			return err
+		}
+	}
+
+	t.Run("WithErrMapper：not-found 对外替换为指定错误", func(t *testing.T) {
 		sentinel := errors.New("zeus: gorm.ErrRecordNotFound 形态")
-		svc := newStubService(&stubRepo{getErr: notFound}, WithNotFoundErr(sentinel))
+		svc := newStubService(&stubRepo{getErr: notFound}, WithErrMapper(notFoundOnly(sentinel)))
 		_, err := svc.Get(ctx, 9)
 		if !errors.Is(err, sentinel) {
 			t.Fatalf("expected mapped sentinel, got %v", err)
 		}
 	})
 
-	t.Run("WithNotFoundErr(自用码表 BizError)：body.code 直通 40401", func(t *testing.T) {
+	t.Run("WithErrMapper(自用码表 BizError)：body.code 直通 40401", func(t *testing.T) {
 		svc := newStubService(&stubRepo{getErr: notFound},
-			WithNotFoundErr(bizerrors.NewBizErrorWithStatus(40401, 404, "resource not found")))
+			WithErrMapper(notFoundOnly(bizerrors.NewBizErrorWithStatus(40401, 404, "resource not found"))))
 		_, err := svc.Get(ctx, 9)
 		var be *bizerrors.BizError
 		if !errors.As(err, &be) || be.BizCode != 40401 {
@@ -273,27 +283,20 @@ func TestBaseService_NotFoundErrMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("WithNotFoundErr(nil)：不吞错误，维持默认 404（负例）", func(t *testing.T) {
-		svc := newStubService(&stubRepo{getErr: notFound}, WithNotFoundErr(nil))
-		_, err := svc.Get(ctx, 9)
-		assertNotFound(t, err)
-	})
-
-	t.Run("WithNotFoundErr 只替换 not-found：duplicate 原样上抛（#160）", func(t *testing.T) {
+	t.Run("WithErrMapper 只替换 not-found：duplicate 原样上抛（#160）", func(t *testing.T) {
 		dup := errors.New("constraint failed: UNIQUE constraint failed: users.email (2067)")
 		svc := newStubService(&stubRepo{createErr: dup},
-			WithNotFoundErr(bizerrors.NewBizErrorWithStatus(40401, 404, "not found")))
+			WithErrMapper(notFoundOnly(bizerrors.NewBizErrorWithStatus(40401, 404, "not found"))))
 		_, err := svc.Create(ctx, &svcCreateReq{Name: "x"})
 		if err == nil {
 			t.Fatal("expected duplicate error")
 		}
-		// 旧实现无条件替换全部错误 ⇒ duplicate 被伪装成 40401 not-found（#160）
 		if !errors.Is(err, dup) {
 			t.Fatalf("duplicate 错误应原样上抛（含 Cause 链），got %v", err)
 		}
 		var be *bizerrors.BizError
 		if errors.As(err, &be) {
-			t.Errorf("duplicate 不得被 WithNotFoundErr 换成 not-found BizError，got %v", err)
+			t.Errorf("duplicate 不得被映射器换成 not-found BizError，got %v", err)
 		}
 	})
 
@@ -450,16 +453,16 @@ func (r *trackingTxRepo) GetByIDForUpdate(ctx context.Context, id int64) (*stubE
 }
 
 // TestBaseService_Delete_TxPath_Symmetric（#343）：repo 实现 TxRepository 时
-// Delete 走 deleteInTx（afterDelete 报错整体回滚）；不支持时回退 deleteNoTx。
+// Delete 走 deleteInTx（afterDeleteTx 报错整体回滚）；不支持时回退 deleteNoTx。
 func TestBaseService_Delete_TxPath_Symmetric(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("TxRepository：afterDelete 报错时事务回滚", func(t *testing.T) {
+	t.Run("TxRepository：afterDeleteTx 报错时事务回滚", func(t *testing.T) {
 		base := &stubRepo{delRows: 1}
 		txRepo := &trackingTxRepo{stubRepo: base, txView: &stubTxRepo{base}}
 		afterErr := errors.New("after delete failed")
 
-		svc := newStubService(txRepo).SetAfterDelete(func(_ context.Context, _ int64) error {
+		svc := newStubService(txRepo).SetAfterDeleteTx(func(_ context.Context, _ int64, _ Repository[stubEntity, int64]) error {
 			return afterErr
 		})
 		if err := svc.Delete(ctx, 9); !errors.Is(err, afterErr) {
@@ -471,16 +474,12 @@ func TestBaseService_Delete_TxPath_Symmetric(t *testing.T) {
 		}
 	})
 
-	t.Run("TxRepository：rows==0 映射 not-found 且事务回滚、不调 afterDelete", func(t *testing.T) {
+	t.Run("TxRepository：rows==0 映射 not-found 且事务回滚、不调 afterDeleteTx", func(t *testing.T) {
 		base := &stubRepo{delRows: 0}
 		txRepo := &trackingTxRepo{stubRepo: base, txView: &stubTxRepo{base}}
 		afterRan := false
 
 		svc := newStubService(txRepo).
-			SetAfterDelete(func(_ context.Context, _ int64) error {
-				afterRan = true
-				return nil
-			}).
 			SetAfterDeleteTx(func(_ context.Context, _ int64, _ Repository[stubEntity, int64]) error {
 				afterRan = true
 				return nil
@@ -488,7 +487,7 @@ func TestBaseService_Delete_TxPath_Symmetric(t *testing.T) {
 		err := svc.Delete(ctx, 9)
 		assertNotFound(t, err)
 		if afterRan {
-			t.Error("rows==0 时不应触发 afterDelete / afterDeleteTx")
+			t.Error("rows==0 时不应触发 afterDeleteTx")
 		}
 		if txRepo.txCalled != 1 || txRepo.rolledBack != 1 || txRepo.committed != 0 {
 			t.Errorf("tx state = called:%d rolledBack:%d committed:%d, want 1/1/0",
@@ -499,7 +498,7 @@ func TestBaseService_Delete_TxPath_Symmetric(t *testing.T) {
 	t.Run("非 TxRepository：维持无事务回退行为", func(t *testing.T) {
 		stub := &stubRepo{delRows: 1}
 		afterErr := errors.New("after delete no-tx")
-		svc := newStubService(stub).SetAfterDelete(func(_ context.Context, _ int64) error {
+		svc := newStubService(stub).SetAfterDeleteTx(func(_ context.Context, _ int64, _ Repository[stubEntity, int64]) error {
 			return afterErr
 		})
 		if err := svc.Delete(ctx, 9); !errors.Is(err, afterErr) {
@@ -509,8 +508,8 @@ func TestBaseService_Delete_TxPath_Symmetric(t *testing.T) {
 }
 
 // TestBaseService_TxHooks_OrderAndRepoPropagation（#344）：验证 Set*Tx 钩子的
-// 执行顺序（先旧钩子再 Tx 钩子）以及传入的 Repository 实例（事务路径为 RunInTx
-// 的事务视图，无事务路径回退为 s.repo）。
+// 执行顺序（beforeTx → afterTx）以及传入的 Repository 实例（事务路径为
+// RunInTx 的事务视图，无事务路径回退为 s.repo）。
 func TestBaseService_TxHooks_OrderAndRepoPropagation(t *testing.T) {
 	ctx := context.Background()
 
@@ -522,17 +521,9 @@ func TestBaseService_TxHooks_OrderAndRepoPropagation(t *testing.T) {
 		var order []string
 		var beforeGotRepo, afterGotRepo Repository[stubEntity, int64]
 		svc := newStubService(txRepo).
-			SetBeforeUpdate(func(_ context.Context, _ int64, _ *svcUpdateReq, _ *stubEntity) error {
-				order = append(order, "before")
-				return nil
-			}).
 			SetBeforeUpdateTx(func(_ context.Context, _ int64, _ *svcUpdateReq, _ *stubEntity, r Repository[stubEntity, int64]) error {
 				order = append(order, "beforeTx")
 				beforeGotRepo = r
-				return nil
-			}).
-			SetAfterUpdate(func(_ context.Context, _ *stubEntity) error {
-				order = append(order, "after")
 				return nil
 			}).
 			SetAfterUpdateTx(func(_ context.Context, _ *stubEntity, r Repository[stubEntity, int64]) error {
@@ -544,7 +535,7 @@ func TestBaseService_TxHooks_OrderAndRepoPropagation(t *testing.T) {
 		if _, err := svc.Update(ctx, 7, &svcUpdateReq{Name: "new"}); err != nil {
 			t.Fatalf("Update: %v", err)
 		}
-		wantOrder := []string{"before", "beforeTx", "after", "afterTx"}
+		wantOrder := []string{"beforeTx", "afterTx"}
 		if len(order) != len(wantOrder) {
 			t.Fatalf("hook order = %v, want %v", order, wantOrder)
 		}
@@ -588,17 +579,9 @@ func TestBaseService_TxHooks_OrderAndRepoPropagation(t *testing.T) {
 		var order []string
 		var beforeGotRepo, afterGotRepo Repository[stubEntity, int64]
 		svc := newStubService(txRepo).
-			SetBeforeDelete(func(_ context.Context, _ int64) error {
-				order = append(order, "before")
-				return nil
-			}).
 			SetBeforeDeleteTx(func(_ context.Context, _ int64, r Repository[stubEntity, int64]) error {
 				order = append(order, "beforeTx")
 				beforeGotRepo = r
-				return nil
-			}).
-			SetAfterDelete(func(_ context.Context, _ int64) error {
-				order = append(order, "after")
 				return nil
 			}).
 			SetAfterDeleteTx(func(_ context.Context, _ int64, r Repository[stubEntity, int64]) error {
@@ -610,7 +593,7 @@ func TestBaseService_TxHooks_OrderAndRepoPropagation(t *testing.T) {
 		if err := svc.Delete(ctx, 7); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
-		wantOrder := []string{"before", "beforeTx", "after", "afterTx"}
+		wantOrder := []string{"beforeTx", "afterTx"}
 		if len(order) != len(wantOrder) {
 			t.Fatalf("hook order = %v, want %v", order, wantOrder)
 		}

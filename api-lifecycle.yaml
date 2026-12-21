@@ -36,8 +36,8 @@ packages:
     reason: GORM 客户端封装根包（Open/OpenMySQL/WithConnectionPool 连接池、Paginate 分页、InTransactionContext 事务、Model/IntSoftDelete 模型基座、FilterBuilder/SubqueryIn、RunWithAdvisoryLock、dialect.DateBucket、redact、AuditPlugin、SingletonRepo 等装配与导出面，包名 gormx）。按本清单口径实测消费方 1 个仓 2 个生产 import 文件（oekit/data：gormx/generic.go、gormx/shell.go；伞仓 oekit 的 matrix.go 仅 BOM 元数据字符串，不计 import）。破坏史：v0.8.0 BREAKING 根包 OpenPureGoSQLite 移出（#72）、v0.9.0 BREAKING WithConnectionPool 参数顺序对齐（#76）、v0.11.12 审计批改可观测语义（IntSoftDelete.Scan fail-closed、分页溢出回显一致、ILIKE 方言 MySQL 改写 LOWER）、v0.14.0 OpenMySQL 漏配 Host/Port 改 fail-fast（⚠ 行为面）、v0.16.2 DateBucket MySQL 统一返回 YYYY-MM-DD 文本（parseTime=true 下不再 RFC3339，可观测语义变更）；v0.17.0 仅 additive（TxRepository Delete 事务对称、intsoftdelete UniqueAliveIndexSQL 辅助）。故稳定承诺自 v0.17.0（最后行为变更 v0.16.2 的下一发布版）起算。
   - pkg: crud
     level: Stable
-    since: v0.11.13
-    reason: 框架无关 CRUD 泛型 Service/Repository（BaseService/Reader/Writer/TxRepository/Query fail-closed 白名单、分页信封、事务感知钩子），本仓消费面最大的包。按本清单口径实测消费方 2 个仓 12 个生产 import 文件（oekit/data：cached/ 六文件 + crud/shell.go、crud/generic.go、gormrepo/shell.go 共 9；oekit/hertz：crudh/query.go、handler.go、options.go 共 3；测试 import 另计）。破坏史：v0.6.0 BREAKING 主键泛型化（ID comparable）、v0.7.0 BREAKING Writer 写方法签名加 (int64, error)、v0.11.12 #154/#155 标识符白名单 fail-closed 与 Page 入口归一（多字段 order 串等此前裸内插的调用形态整条丢弃，可观测语义变更，为最后已公告 breaking）；v0.11.15 #196 Omit 白名单收口属 #154 已公告契约的信号面收敛（Omit 列名不拼 SQL），v0.13.0 溢出回退属向 #233 已声明口径收敛的修复，v0.17.0 事务感知钩子为新增导出且旧签名不动（additive）。故稳定承诺自 v0.11.13（最后 breaking v0.11.12 的下一发布版）起算。
+    since: v0.20.0
+    reason: 框架无关 CRUD 泛型 Service/Repository（BaseService/Reader/Writer/TxRepository/Query fail-closed 白名单、分页信封、事务感知钩子），本仓消费面最大的包。按本清单口径实测消费方 2 个仓 12 个生产 import 文件（oekit/data：cached/ 六文件 + crud/shell.go、crud/generic.go、gormrepo/shell.go 共 9；oekit/hertz：crudh/query.go、handler.go、options.go 共 3；测试 import 另计）。破坏史：v0.6.0 BREAKING 主键泛型化（ID comparable）、v0.7.0 BREAKING Writer 写方法签名加 (int64, error)、v0.11.12 #154/#155 标识符白名单 fail-closed 与 Page 入口归一（多字段 order 串等此前裸内插的调用形态整条丢弃，可观测语义变更）；v0.11.15 #196 Omit 白名单收口属 #154 已公告契约的信号面收敛（Omit 列名不拼 SQL），v0.13.0 溢出回退属向 #233 已声明口径收敛的修复，v0.17.0 事务感知钩子为新增导出且旧签名不动（additive）；v0.20.0 BREAKING：删除旧非事务钩子 SetBeforeUpdate/SetAfterUpdate/SetBeforeDelete/SetAfterDelete 及双执行顺序（仅保留 SetBeforeUpdateTx/SetAfterUpdateTx/SetBeforeDeleteTx/SetAfterDeleteTx 事务感知钩子），删除 WithNotFoundErr（仅保留 WithErrMapper 作为唯一错误映射入口）。故稳定承诺自 v0.20.0（本轮 breaking 的下一发布版）起算。
   - pkg: gormrepo
     level: Stable
     since: v0.6.1
@@ -66,8 +66,8 @@ packages:
     reason: 泛型 JSON 列类型（JSONSlice[T]/JSONMap[K,V]，Scan/Value 五件套、nil↔NULL 与空集合可区分，#80）。按本清单口径实测消费方 1 个仓 1 个生产 import 文件 + 1 个测试文件（均 oekit/data）。判据成熟度低：v0.11.3 新落地、API 演进方向（更多列类型/驱动兼容矩阵）未定型，虽已有真实下游且落地以来零破坏，仍按「新包默认 Experimental」定级、升级风险自负；是下一个 Stable 晋升候选。since 取首次落地发布版 v0.11.3。
   - pkg: tenant
     level: Experimental
-    since: v0.15.0
-    reason: 多租户强制谓词注入子包（#225，经 GORM 回调 Register 的存储层强制注入面，与 scoper 调用侧显式 Scopes 互补）。按本清单口径实测消费方 0 个仓 0 个 import 文件。v0.15.0 新落地（2026-11-24），注入语义（谓词强制/Default 桶/软删谓词/WithoutScope 逃生门）尚未经生产下游验证，定级 Experimental、升级风险自负；自落地无破坏，since 取首次落地发布版 v0.15.0。
+    since: v0.20.0
+    reason: 多租户强制谓词注入子包（#225，经 GORM 回调 Register 的存储层强制注入面，与 scoper 调用侧显式 Scopes 互补）。按本清单口径实测消费方 0 个仓 0 个 import 文件。v0.15.0 新落地（2026-11-24），注入语义（谓词强制/Default 桶/软删谓词/WithoutScope 逃生门）尚未经生产下游验证，定级 Experimental、升级风险自负。v0.20.0 BREAKING：缺失租户上下文由隐式回落 Default 改为 fail-closed——FromContext 改返回 (string, bool) 并新增 Lookup(ctx) (string, bool)，GORM Query/Update/Delete/Create 回调在无租户且未 WithoutScope 时报 ErrNoTenant（显式 Default 桶经 NewContext(ctx, Default/"")）。
   - pkg: internal/sqlident
     level: Experimental
     since: v0.11.14
