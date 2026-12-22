@@ -1,5 +1,9 @@
 
 
+## [v0.21.1] — 2026-12-22
+
+- fix: 代码模式门禁收口——internal/openconfig 裸 Option 改名 ConfigOption；tenant 回调 AddError 返回值显式判空（消除两处新增 R2/R4a 违例）
+
 ## [v0.21.0] — 2026-12-22
 
 - BREAKING: NewDefaultLogger/Open 默认日志级别 Info→Warn（缺省不再打印含完整绑定值的全量 SQL；需要 Info 显式 LogMode(logger.Info) 并建议 WithRedactColumns）
