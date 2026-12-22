@@ -1,5 +1,12 @@
 
 
+## [v0.22.0] — 2026-12-23
+
+- BREAKING(tenant): Schema nil 或显式 Table 与模型 schema 不一致时除非 WithoutScope 返回 ErrNoTenant（堵跨租户 fail-open）；注册失败回滚清理
+fix(gormrepo): GroupBy 计数子查询 Select("1")、外层不再重复套 queryDecorator；BREAKING Count/PaginateList 的 GroupBy total 统一为分组数
+fix: RepairSequences 枚举 identity 序列（deptype='i'）并全程 schema 限定
+BREAKING(migrate): 唯一键冲突仅显式幂等 INSERT 可跳过，普通 INSERT/UPDATE/DELETE 冲突失败；IsIgnorableError 收敛为 DDL 重复对象
+
 ## [v0.21.1] — 2026-12-22
 
 - fix: 代码模式门禁收口——internal/openconfig 裸 Option 改名 ConfigOption；tenant 回调 AddError 返回值显式判空（消除两处新增 R2/R4a 违例）
