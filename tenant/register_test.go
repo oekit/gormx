@@ -305,6 +305,191 @@ func TestRegisterUpdateDeleteScoped(t *testing.T) {
 	}
 }
 
+// TestRegisterTableAndSchemaNilFailClosed 回归（P0）：裸 Table(...)（Schema nil）
+// 与显式 Table 覆盖模型 schema（如 Model(&Global{}).Table("tenant_rows")）
+// 此前直接 return 跳过注入——可跨租户改删/Create 任意租户行。修复后两者除非
+// WithoutScope 一律以 ErrNoTenant fail-closed；正常 Model(&T{}) 与全局表不受影响。
+func TestRegisterTableAndSchemaNilFailClosed(t *testing.T) {
+	db := openDB(t)
+	if err := Register(db); err != nil {
+		t.Fatal(err)
+	}
+	bg := WithoutScope(context.Background())
+	for _, row := range []tenantRow{
+		{ID: 1, TenantID: "acme", Note: "a"},
+		{ID: 2, TenantID: "globex", Note: "g"},
+	} {
+		if err := db.WithContext(bg).Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.WithContext(context.Background()).Create(&globalRow{ID: 1, Name: "g"}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	acme := NewContext(context.Background(), "acme")
+	targetID := int64(2) // globex 行
+	cases := []struct {
+		name string
+		run  func() *gorm.DB
+	}{
+		{"Table.Update(column,value)", func() *gorm.DB {
+			return db.WithContext(acme).Table("tenant_rows").Where("id = ?", targetID).Update("note", "hacked")
+		}},
+		{"Table.Update(column,value) 无租户 ctx", func() *gorm.DB {
+			return db.WithContext(context.Background()).Table("tenant_rows").Where("id = ?", targetID).Update("note", "hacked")
+		}},
+		{"Table.Updates(map)", func() *gorm.DB {
+			return db.WithContext(acme).Table("tenant_rows").Where("id = ?", targetID).Updates(map[string]any{"note": "hacked"})
+		}},
+		{"Table.Create(map)", func() *gorm.DB {
+			return db.WithContext(acme).Table("tenant_rows").Create(map[string]any{
+				"id": 99, "tenant_id": "acme", "note": "injected",
+			})
+		}},
+		{"Model(Global).Table(tenant_rows).Update", func() *gorm.DB {
+			return db.WithContext(acme).Model(&globalRow{}).Table("tenant_rows").Where("id = ?", targetID).Update("note", "hacked")
+		}},
+		{"Table.Delete(map)", func() *gorm.DB {
+			return db.WithContext(acme).Table("tenant_rows").Where("id = ?", targetID).Delete(map[string]any{})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := tc.run()
+			if !errors.Is(res.Error, ErrNoTenant) {
+				t.Fatalf("应 fail-closed 报 ErrNoTenant, got %v", res.Error)
+			}
+		})
+	}
+
+	// 跨租户改删不得发生、Create 不得落库。
+	var globex tenantRow
+	if err := db.WithContext(bg).Where("id = ?", targetID).First(&globex).Error; err != nil {
+		t.Fatal(err)
+	}
+	if globex.Note != "g" {
+		t.Fatalf("globex 行被跨租户改写: note=%q", globex.Note)
+	}
+	var total int64
+	if err := db.WithContext(bg).Model(&tenantRow{}).Count(&total).Error; err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 {
+		t.Fatalf("tenant_rows 行数=%d, want 2（Create(map) 被注入或删除发生）", total)
+	}
+
+	// 同表名显式 Table 与 schema 一致：正常注入租户谓词（0 行、不误伤）。
+	res := db.WithContext(acme).Model(&tenantRow{}).Table("tenant_rows").Where("id = ?", targetID).Update("note", "hacked")
+	if res.Error != nil {
+		t.Fatalf("同表名 Table 不应误报: %v", res.Error)
+	}
+	if res.RowsAffected != 0 {
+		t.Fatalf("acme 上下文不应改到 globex 行, RowsAffected=%d", res.RowsAffected)
+	}
+
+	// WithoutScope 逃生门放行各形态（含显式写入/跨租户运维）。
+	if err := db.WithContext(bg).Table("tenant_rows").Where("id = ?", targetID).Update("note", "esc-update").Error; err != nil {
+		t.Fatalf("WithoutScope Table.Update 应放行: %v", err)
+	}
+	if err := db.WithContext(bg).Table("tenant_rows").Where("id = ?", targetID).Updates(map[string]any{"note": "esc-updates"}).Error; err != nil {
+		t.Fatalf("WithoutScope Table.Updates 应放行: %v", err)
+	}
+	if err := db.WithContext(bg).Model(&globalRow{}).Table("tenant_rows").Where("id = ?", targetID).Update("note", "esc-global").Error; err != nil {
+		t.Fatalf("WithoutScope Model(Global).Table.Update 应放行: %v", err)
+	}
+	if err := db.WithContext(bg).Table("tenant_rows").Create(map[string]any{
+		"id": 99, "tenant_id": "acme", "note": "esc-create",
+	}).Error; err != nil {
+		t.Fatalf("WithoutScope Table.Create 应放行: %v", err)
+	}
+	if err := db.WithContext(bg).Table("tenant_rows").Where("id = ?", 99).Delete(map[string]any{}).Error; err != nil {
+		t.Fatalf("WithoutScope Table.Delete 应放行: %v", err)
+	}
+	globex = tenantRow{}
+	if err := db.WithContext(bg).Where("id = ?", targetID).First(&globex).Error; err != nil {
+		t.Fatal(err)
+	}
+	if globex.Note != "esc-global" {
+		t.Fatalf("WithoutScope 更新应生效, got note=%q", globex.Note)
+	}
+}
+
+// TestRegisterPartialFailureRollsBack 回归（P3/P2）：回调注册中途失败必须
+// 摘除已注册回调并撤销 registered 登记——否则后续重试恒 ErrAlreadyRegistered，
+// 且半注册状态残留（隔离面不完整却已生效）。
+func TestRegisterPartialFailureRollsBack(t *testing.T) {
+	const scopeName = "gormx:tenant:scope"
+	const setName = "gormx:tenant:set"
+	cases := []struct {
+		name   string
+		break_ func(t *testing.T, db *gorm.DB)
+	}{
+		{"Delete 阶段失败", func(t *testing.T, db *gorm.DB) {
+			// 同名反向排序回调（After gorm:delete）使 Before("gorm:delete") 注册冲突
+			if err := db.Callback().Delete().After("gorm:delete").Register(scopeName, func(*gorm.DB) {}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"Create 阶段失败", func(t *testing.T, db *gorm.DB) {
+			if err := db.Callback().Create().After("gorm:create").Register(setName, func(*gorm.DB) {}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openDB(t)
+			tc.break_(t, db)
+			err := Register(db)
+			if err == nil {
+				t.Fatal("回调注册冲突应返回 error（fail-loud）")
+			}
+			if errors.Is(err, ErrAlreadyRegistered) {
+				t.Fatalf("首次失败不应报 ErrAlreadyRegistered: %v", err)
+			}
+			// 已注册回调必须被摘除（冲突回调同样按同名清理），不残留半注册面。
+			for _, caseCB := range []struct {
+				name string
+				get  func(string) func(*gorm.DB)
+			}{
+				{"Query", db.Callback().Query().Get},
+				{"Update", db.Callback().Update().Get},
+				{"Delete", db.Callback().Delete().Get},
+			} {
+				if caseCB.get(scopeName) != nil {
+					t.Fatalf("%s 回调未在失败回滚中摘除", caseCB.name)
+				}
+			}
+			if db.Callback().Create().Get(setName) != nil {
+				t.Fatal("Create 回调未在失败回滚中摘除")
+			}
+			// registered 登记已撤销：重试应成功（而不是 ErrAlreadyRegistered）。
+			if err := Register(db); err != nil {
+				t.Fatalf("失败回滚后重试 Register 应成功: %v", err)
+			}
+			if err := Register(db); !errors.Is(err, ErrAlreadyRegistered) {
+				t.Fatalf("重试成功后再次注册应报 ErrAlreadyRegistered, got %v", err)
+			}
+			// 重试后的回调确实生效（租户隔离面完整）。
+			ctx := NewContext(context.Background(), "acme")
+			if err := db.WithContext(ctx).Create(&tenantRow{ID: 1, TenantID: "acme", Note: "ok"}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithContext(WithoutScope(context.Background())).Create(&tenantRow{ID: 2, TenantID: "globex", Note: "other"}).Error; err != nil {
+				t.Fatal(err)
+			}
+			var rows []tenantRow
+			if err := db.WithContext(ctx).Find(&rows).Error; err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0].TenantID != "acme" {
+				t.Fatalf("重试后的回调未生效: %+v", rows)
+			}
+		})
+	}
+}
+
 // TestNormalizeAndKey 归一单出口与复合键形态。
 func TestNormalizeAndKey(t *testing.T) {
 	if got := Normalize("  "); got != Default {

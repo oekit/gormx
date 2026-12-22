@@ -5,10 +5,12 @@ package tenant
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 )
 
 // registered 已注册实例登记（key = *gorm.DB 指针）。GORM 的回调 Register
@@ -58,15 +60,82 @@ func WithCallbackPrefix(prefix string) RegisterOption {
 	}
 }
 
+// tenantScopeSchema 返回可用于租户谓词注入判定的 schema；返回 nil 表示当前
+// 语句不可安全判定，调用方必须 fail-closed：
+//
+//   - Statement.Schema 为 nil：裸 Table(...).Update(map)/Create(map) 等无模型
+//     语句无法知道目标表是否有租户列，放行即跨租户改删旁路；
+//   - 显式 Table 与 schema 表不一致：Model(&Global{}).Table("tenant_rows") 借用
+//     无租户列的全局模型 schema 指向租户表，按 schema 判定会误判为全局表而
+//     跳过注入。
+//
+// 两者都只能由调用方显式 WithoutScope(ctx) 逃生门放行。
+func tenantScopeSchema(tx *gorm.DB) *schema.Schema {
+	if tx == nil || tx.Statement == nil || tx.Statement.Schema == nil {
+		return nil
+	}
+	sc := tx.Statement.Schema
+	if tx.Statement.Table == "" || !sameTableName(tx.Statement.Table, sc.Table) {
+		return nil
+	}
+	return sc
+}
+
+// sameTableName 比较 GORM Statement.Table 与 schema.Table（忽略 schema 前缀、
+// 引号与大小写差异）。schema 不可解析/显式别名等存疑形态按不一致处理——
+// 宁可 fail-closed 要求 WithoutScope，也不放过跨租户旁路。
+func sameTableName(stmtTable, schemaTable string) bool {
+	a := lastTableSegment(stmtTable)
+	b := lastTableSegment(schemaTable)
+	a = strings.Trim(a, "\"`")
+	b = strings.Trim(b, "\"`")
+	return a != "" && strings.EqualFold(a, b)
+}
+
+func lastTableSegment(name string) string {
+	name = strings.TrimSpace(name)
+	if i := strings.LastIndexByte(name, '.'); i >= 0 {
+		name = name[i+1:]
+	}
+	return name
+}
+
+// failNoTenant 把 ErrNoTenant 写入 tx（回调无返回通道；AddError 写后当前
+// 回调 return 即可终止本回调）。
+func failNoTenant(tx *gorm.DB) {
+	if err := tx.AddError(ErrNoTenant); err != nil {
+		return
+	}
+}
+
+// rollbackCallbacks 逆序摘除本次 Register 已触达的回调并清 registered 登记。
+// 注册中途失败若不清理：registered 仍占位导致后续重试恒 ErrAlreadyRegistered，
+// 且已挂上的 Query/Update/Delete 回调构成半注册状态（隔离面不完整却已生效）。
+func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error {
+	var errs []error
+	for i := len(removals) - 1; i >= 0; i-- {
+		if err := removals[i](); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	registered.Delete(db)
+	if cleanupErr := errors.Join(errs...); cleanupErr != nil {
+		return errors.Join(cause, fmt.Errorf("gormx/tenant: 回滚已注册回调失败: %w", cleanupErr))
+	}
+	return cause
+}
+
 // Register 把租户强制注入回调注册到给定 *gorm.DB（每库实例一次）。注册
 // 失败（重名等）返回 error——回调缺失 = 租户隔离静默失效，必须 fail-loud
-// 拒绝半注册状态启动。
+// 拒绝半注册状态启动；注册中途失败会摘除已注册回调并撤销登记，允许重试。
 //
 // 注入面：Query/Update/Delete（表模型带租户列 ⇒ 谓词无条件注入；显式
 // WithoutScope(ctx) 跳过；ctx 未声明租户且未 WithoutScope ⇒ 回调以
-// ErrNoTenant 失败，绝不静默回落 Default）；Create（tenant_id 零值从 ctx
-// 回填，显式写入优先；ctx 无租户同样 ErrNoTenant，除非 WithoutScope）。
-// 软删除谓词（deleted_at IS NULL）随软删除开关一并注入。
+// ErrNoTenant 失败，绝不静默回落 Default）；Schema 缺失（裸 Table(...) 操作
+// map 等）或显式 Table 与模型 schema 表不一致时同样 fail-closed 报
+// ErrNoTenant（除非 WithoutScope）；Create（tenant_id 零值从 ctx 回填，显式
+// 写入优先；ctx 无租户同样 ErrNoTenant，除非 WithoutScope）。软删除谓词
+// （deleted_at IS NULL）随软删除开关一并注入。
 func Register(db *gorm.DB, opts ...RegisterOption) error {
 	if db == nil {
 		return errors.New("gormx/tenant: Register 需要非 nil *gorm.DB")
@@ -85,53 +154,46 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		if ScopeSkipped(tx.Statement.Context) {
 			return
 		}
-		if tx.Statement.Schema == nil {
-			return // 裸 Table() 形态：无模型 schema 可判，跳过（此类站点须手工拼条件）
+		sc := tenantScopeSchema(tx)
+		if sc == nil {
+			failNoTenant(tx)
+			return
 		}
-		if tx.Statement.Schema.LookUpField(cfg.column) == nil {
+		if sc.LookUpField(cfg.column) == nil {
 			return // 全局基础设施表：无租户列，不受影响
 		}
 		tenantID, ok := FromContext(tx.Statement.Context)
 		if !ok {
-			if err := tx.AddError(ErrNoTenant); err != nil {
-				return // AddError 已把 ErrNoTenant 写入 tx.Error；回调无返回通道，终止当前回调即可
-			}
+			failNoTenant(tx)
+			return
 		}
 		tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{
 			clause.Eq{Column: clause.Column{Name: cfg.column}, Value: tenantID},
 		}})
-		if cfg.softDelete && tx.Statement.Schema.LookUpField("deleted_at") != nil && !DeletedIncluded(tx.Statement.Context) {
+		if cfg.softDelete && sc.LookUpField("deleted_at") != nil && !DeletedIncluded(tx.Statement.Context) {
 			tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{
 				clause.Eq{Column: clause.Column{Name: "deleted_at"}, Value: nil},
 			}})
 		}
 	}
-	if err := db.Callback().Query().Before("gorm:query").Register(cfg.callbackPrefix+":scope", scope); err != nil {
-		return fmt.Errorf("gormx/tenant: 注册 Query 回调失败: %w", err)
-	}
-	if err := db.Callback().Update().Before("gorm:update").Register(cfg.callbackPrefix+":scope", scope); err != nil {
-		return fmt.Errorf("gormx/tenant: 注册 Update 回调失败: %w", err)
-	}
-	if err := db.Callback().Delete().Before("gorm:delete").Register(cfg.callbackPrefix+":scope", scope); err != nil {
-		return fmt.Errorf("gormx/tenant: 注册 Delete 回调失败: %w", err)
-	}
 
 	setTenant := func(tx *gorm.DB) {
-		if tx.Statement.Schema == nil {
-			return
-		}
-		f := tx.Statement.Schema.LookUpField(cfg.column)
-		if f == nil {
-			return
-		}
 		if ScopeSkipped(tx.Statement.Context) {
 			return // 逃生门：不要求 ctx 租户，也不代填（显式写入原样保留）
 		}
+		sc := tenantScopeSchema(tx)
+		if sc == nil {
+			failNoTenant(tx)
+			return
+		}
+		f := sc.LookUpField(cfg.column)
+		if f == nil {
+			return
+		}
 		tenantID, ok := FromContext(tx.Statement.Context)
 		if !ok {
-			if err := tx.AddError(ErrNoTenant); err != nil {
-				return // AddError 已把 ErrNoTenant 写入 tx.Error；回调无返回通道，终止当前回调即可
-			}
+			failNoTenant(tx)
+			return
 		}
 		if v, zero := f.ValueOf(tx.Statement.Context, tx.Statement.ReflectValue); !zero {
 			if s, ok := v.(string); ok && s != "" {
@@ -140,8 +202,27 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		}
 		tx.Statement.SetColumn(cfg.column, tenantID)
 	}
-	if err := db.Callback().Create().Before("gorm:create").Register(cfg.callbackPrefix+":set", setTenant); err != nil {
-		return fmt.Errorf("gormx/tenant: 注册 Create 回调失败: %w", err)
+
+	var removals []func() error
+	rollback := func(cause error) error { return rollbackCallbacks(db, removals, cause) }
+	nameScope := cfg.callbackPrefix + ":scope"
+	nameSet := cfg.callbackPrefix + ":set"
+
+	removals = append(removals, func() error { return db.Callback().Query().Remove(nameScope) })
+	if err := db.Callback().Query().Before("gorm:query").Register(nameScope, scope); err != nil {
+		return rollback(fmt.Errorf("gormx/tenant: 注册 Query 回调失败: %w", err))
+	}
+	removals = append(removals, func() error { return db.Callback().Update().Remove(nameScope) })
+	if err := db.Callback().Update().Before("gorm:update").Register(nameScope, scope); err != nil {
+		return rollback(fmt.Errorf("gormx/tenant: 注册 Update 回调失败: %w", err))
+	}
+	removals = append(removals, func() error { return db.Callback().Delete().Remove(nameScope) })
+	if err := db.Callback().Delete().Before("gorm:delete").Register(nameScope, scope); err != nil {
+		return rollback(fmt.Errorf("gormx/tenant: 注册 Delete 回调失败: %w", err))
+	}
+	removals = append(removals, func() error { return db.Callback().Create().Remove(nameSet) })
+	if err := db.Callback().Create().Before("gorm:create").Register(nameSet, setTenant); err != nil {
+		return rollback(fmt.Errorf("gormx/tenant: 注册 Create 回调失败: %w", err))
 	}
 	return nil
 }

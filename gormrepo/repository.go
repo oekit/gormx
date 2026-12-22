@@ -206,25 +206,18 @@ func (r *GormRepository[T, ID]) GetByCondition(ctx context.Context, query any, a
 
 // List 查询列表并返回分页结果。
 // total 在不带分页的条件下统计，分页仅作用于列表查询。
-// 带 GroupBy 时 total 为分组数（对分组结果做子查询计数）——
-// 直接 COUNT(*) 会按组聚合、GORM 只读第一行，total 退化为第一组的行数。
+// 带 GroupBy 时 total 为分组数（对分组结果做子查询计数，与 Count/PaginateList
+// 同口径）——直接 COUNT(*) 会按组聚合、GORM 只读第一行，total 退化为第一组
+// 的行数。
 // 计数与列表语句均注入查询装饰器。
 func (r *GormRepository[T, ID]) List(ctx context.Context, q *crud.Query) ([]T, int64, error) {
 	var total int64
 	// Count 必须在不带 OFFSET/LIMIT 的语句上执行：
 	// OFFSET 会跳过聚合行，page>=2 时 total 恒为 0
 	if q != nil && q.Spec().GroupBy != "" {
-		// GroupBy 语句：子查询对分组结果计数（total = 分组数，与列表语义一致）
-		subBase, err := r.scopedDB(ctx)
+		var err error
+		total, err = r.countGrouped(ctx, q)
 		if err != nil {
-			return nil, 0, err
-		}
-		sub := countStatement(subBase.Model(new(T)), q, true)
-		cntDB, err := r.scopedDB(ctx)
-		if err != nil {
-			return nil, 0, err
-		}
-		if err := cntDB.Table("(?) AS grouped_count", sub).Count(&total).Error; err != nil {
 			return nil, 0, err
 		}
 	} else {
@@ -384,7 +377,11 @@ func (r *GormRepository[T, ID]) Exists(ctx context.Context, q *crud.Query) (bool
 
 // Count 统计记录数。
 // 分页条件不参与统计（计数语义与页码无关）。
+// 带 GroupBy 时返回分组数（与 List/PaginateList 的 GroupBy total 同口径）。
 func (r *GormRepository[T, ID]) Count(ctx context.Context, q *crud.Query) (int64, error) {
+	if q != nil && q.Spec().GroupBy != "" {
+		return r.countGrouped(ctx, q)
+	}
 	db, err := r.scopedDB(ctx)
 	if err != nil {
 		return 0, err
@@ -398,6 +395,39 @@ func (r *GormRepository[T, ID]) Count(ctx context.Context, q *crud.Query) (int64
 		return 0, err
 	}
 	return count, nil
+}
+
+// groupedCountDBs 构造 GroupBy 计数语句：
+//
+//   - 子查询（sub）带查询装饰器 scope、保留 GroupBy，并显式 Select("1")——
+//     不带投影时 GORM 默认 SELECT *，PostgreSQL/MySQL(ONLY_FULL_GROUP_BY)
+//     会因非分组列出现在 SELECT 列表而报错；显式 SELECT 1 让子查询按分组产行，
+//     外层 count(*) 即分组数；
+//   - 外层计数（outer）直接用未套装饰器的基础 db：再调 scopedDB 会把同一
+//     行级 scope 二次注入到派生表外层（引用原表列/重复谓词，PG/MySQL 报错或
+//     语义漂移）。子查询已带 scope，分组结果已受限，外层只需计数。
+func (r *GormRepository[T, ID]) groupedCountDBs(ctx context.Context, q *crud.Query) (sub, outer *gorm.DB, err error) {
+	subBase, err := r.scopedDB(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	sub = countStatement(subBase.Model(new(T)), q, true).Select("1")
+	outer = r.db.WithContext(ctx).Table("(?) AS grouped_count", sub)
+	return sub, outer, nil
+}
+
+// countGrouped 对分组结果计数（total = 分组数）。与 List/Count 共用同一语句
+// 形态，避免两条路径的 total 口径漂移。
+func (r *GormRepository[T, ID]) countGrouped(ctx context.Context, q *crud.Query) (int64, error) {
+	_, outer, err := r.groupedCountDBs(ctx, q)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	if err := outer.Count(&total).Error; err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 // DB 获取底层 gorm.DB。

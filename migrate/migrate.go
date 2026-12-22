@@ -2,10 +2,13 @@
 //
 // 形态约定（与既有消费方互通，不可改）：
 //   - 脚本清单**单层平铺**：install 与 upgrade 共用一份列表，按 Target 前缀选目录
-//   - 幂等兜底：重复键/列/索引、建表「已存在」类错误一律跳过；多列 ALTER TABLE
-//     ... ADD a, ADD b 失败时自动拆成单列逐条执行（MySQL 的多列 ADD 是原子的，
-//     直接跳过会漏掉真正需要新增的列；非 ADD 子句不连坐 ADD 条目，head 也入
-//     守卫，#164）
+//   - 幂等兜底按语句类型分派：DDL 重复对象错误（建表/索引/列已存在、DROP
+//     不存在的对象等）跳过；数据语句的唯一键冲突仅显式幂等 INSERT（INSERT
+//     IGNORE / INSERT OR IGNORE / ON CONFLICT / ON DUPLICATE KEY UPDATE）放行，
+//     普通 INSERT/UPDATE/DELETE 的唯一冲突一律视为致命（不再静默跳过）；
+//     多列 ALTER TABLE ... ADD a, ADD b 失败时自动拆成单列逐条执行（MySQL
+//     的多列 ADD 是原子的，直接跳过会漏掉真正需要新增的列；非 ADD 子句不连坐
+//     ADD 条目，head 也入守卫，#164）
 //
 // # 已知局限：不支持 DELIMITER / 存储过程脚本（#104）
 //
@@ -166,7 +169,7 @@ func execStatement(ctx context.Context, d *gorm.DB, path string, idx int, stmt s
 	if err == nil {
 		return nil
 	}
-	if !IsIgnorableError(err) {
+	if !isIgnorableStatementError(trimmed, err) {
 		return fmt.Errorf("执行 SQL 文件 %s 第 %d 条语句失败: %w\nSQL: %s", path, idx, err, trimmed)
 	}
 	// 整条跳过前，先尝试把「多列 ADD」拆成单列逐条执行 ——
@@ -229,12 +232,14 @@ func execSplitAlters(ctx context.Context, d *gorm.DB, stmt string) (bool, error)
 
 	// head 守卫（#164）：head 子句逐条单独先执行，绝不携带进 ADD 条目
 	for _, c := range headClauses {
-		if err := d.WithContext(ctx).Exec(prefix + " " + c).Error; err != nil && !IsIgnorableError(err) {
+		subStmt := prefix + " " + c
+		if err := d.WithContext(ctx).Exec(subStmt).Error; err != nil && !isIgnorableStatementError(subStmt, err) {
 			return true, err
 		}
 	}
 	for _, c := range addClauses {
-		if err := d.WithContext(ctx).Exec(prefix + " " + c).Error; err != nil && !IsIgnorableError(err) {
+		subStmt := prefix + " " + c
+		if err := d.WithContext(ctx).Exec(subStmt).Error; err != nil && !isIgnorableStatementError(subStmt, err) {
 			return true, err
 		}
 	}
@@ -322,48 +327,189 @@ func isAddClause(c string) bool {
 	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(c)), "ADD")
 }
 
-// IsIgnorableError 判断异常是否属于「重复执行可跳过」。
+// IsIgnorableError 判断异常是否属于「DDL 重复对象」类可忽略错误：
+// 建表/建索引/加列已存在、DROP 不存在的对象等（MySQL 错误号 1050/1060/
+// 1061/1091 与 PG SQLSTATE 42P07/42P01/42701/42710 类型化主判，英文文案
+// 兜底）。
+//
+// 数据语句的唯一键冲突（PG 23505 / MySQL 1062）**不再**由本函数判为可
+// 忽略：它是否可忽略取决于语句形态——仅显式幂等 INSERT（INSERT IGNORE /
+// INSERT OR IGNORE / ON CONFLICT / ON DUPLICATE KEY UPDATE）放行，普通
+// INSERT/UPDATE/DELETE 的唯一冲突一律视为致命（执行器内部按语句分派见
+// isIgnorableStatementError）。这是行为 breaking：此前 23505/1062 对所有
+// 语句都跳过。
 //
 // 判定面两级（#96，对齐根包 IsBusyErr 的结构论证：驱动文案**不是契约**——
 // MySQL 驱动升级、PG 本地化 locale（lc_messages 非英语时错误文案整句变型）、
 // proxy/中间层改写都会动文案，且文本匹配双向危险：漏匹配让幂等错误中断
 // 迁移，过宽匹配让致命错误被静默跳过、schema 缺东西而迁移「成功」）：
 //
-//  1. 类型化主判（isIgnorableTyped）：MySQL 错误号（*mysql.MySQLError.Number：
-//     1050/1060/1061/1062/1091）与 PG SQLSTATE（*pgconn.PgError.SQLState()：
-//     42P07/42P01/42701/42710/23505）——码是协议层契约，不受文案漂移影响；
+//  1. 类型化主判（isDDLDuplicateObjectError）：MySQL 错误号与 PG SQLSTATE
+//     协议层契约，不受文案漂移影响；
 //  2. 文案兜底（最后防线）：下方英文子串表，仅覆盖类型化路径够不到的
 //     驱动/方言（如 sqlite 的 "already exists"）。表内容不是契约，
 //     驱动改文案后只剩它时判定即退化——不要反向依赖它。
 //
 // 两级判据都不命中时按致命错误处理（不跳过、显式报错）。
 func IsIgnorableError(err error) bool {
+	return isDDLDuplicateObjectError(err)
+}
+
+// statementKind 语句类别（幂等跳过按类别分派）。
+type statementKind int
+
+const (
+	stmtData             statementKind = iota // 普通数据语句/其它：不跳过任何错误
+	stmtDDL                                   // DDL：仅跳过重复对象类错误
+	stmtIdempotentInsert                      // 显式幂等 INSERT：跳过唯一键冲突
+)
+
+// isIgnorableStatementError 执行器单源判定：按语句类型限定可忽略错误类别。
+//
+//   - DDL：只认重复对象类错误（PG 42P07/42P01/42701/42710、MySQL
+//     1050/1060/1061/1091 及 DDL 文案）；DDL 遇到唯一等价错误（如
+//     CREATE UNIQUE INDEX 撞 23505）不得跳过——
+//   - 显式幂等 INSERT（INSERT IGNORE / INSERT OR IGNORE / ON CONFLICT /
+//     ON DUPLICATE KEY UPDATE）：只认唯一键冲突（PG 23505 / MySQL 1062 /
+//     唯一约束文案）；
+//   - 普通 INSERT、UPDATE、DELETE 及其它数据语句：一律不跳过（冲突即失败）。
+func isIgnorableStatementError(stmt string, err error) bool {
 	if err == nil {
 		return false
 	}
-	if isIgnorableTyped(err) {
-		return true
+	switch classifyStatement(stmt) {
+	case stmtDDL:
+		return isDDLDuplicateObjectError(err)
+	case stmtIdempotentInsert:
+		return isUniqueConflictError(err)
+	default:
+		return false
 	}
-	msg := strings.ToLower(err.Error())
-	for _, needle := range []string{
-		"already exists",
-		"duplicate column name",
-		"duplicate key name",
-		"unknown index",
-		"check that column/key exists",
-		"check that it exists",
-		"duplicate entry",
-		"duplicate key",
-		"duplicate table",
-		"duplicate index",
-		"relation already exists",
-		"already been created",
-	} {
-		if strings.Contains(msg, needle) {
+}
+
+// classifyStatement 取语句首关键字分类；跳过前导空白与 SQL 注释。
+func classifyStatement(stmt string) statementKind {
+	s := trimLeadingSQLComments(stmt)
+	switch leadingKeyword(s) {
+	case "CREATE", "ALTER", "DROP", "TRUNCATE", "COMMENT", "RENAME", "REINDEX":
+		return stmtDDL
+	case "INSERT":
+		if isIdempotentInsert(stmt) {
+			return stmtIdempotentInsert
+		}
+	}
+	return stmtData
+}
+
+// trimLeadingSQLComments 去掉语句前导空白与注释（-- / # 行注释、/* */ 块注释）。
+func trimLeadingSQLComments(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		switch {
+		case strings.HasPrefix(s, "--"), strings.HasPrefix(s, "#"):
+			if i := strings.IndexByte(s, '\n'); i >= 0 {
+				s = s[i+1:]
+				continue
+			}
+			return ""
+		case strings.HasPrefix(s, "/*"):
+			end := strings.Index(s[2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			s = s[2+end+2:]
+		default:
+			return s
+		}
+	}
+}
+
+// leadingKeyword 取首个 ASCII 标识符关键字（大写）。
+func leadingKeyword(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	start := i
+	for i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '_') {
+		i++
+	}
+	return strings.ToUpper(s[start:i])
+}
+
+// isIdempotentInsert 报告 INSERT 是否显式幂等（重复键不会报错/可安全跳过）：
+// INSERT IGNORE（含 MySQL 优先级修饰）、INSERT OR IGNORE（SQLite）、
+// INSERT ... ON CONFLICT ...（PG/SQLite）、INSERT ... ON DUPLICATE KEY UPDATE
+// （MySQL）。引号内字符串/标识符与注释不参与关键字匹配。
+func isIdempotentInsert(stmt string) bool {
+	tokens := unquotedUpperTokens(stmt)
+	if len(tokens) < 2 || tokens[0] != "INSERT" {
+		return false
+	}
+	// INSERT [modifiers...] IGNORE：仅接受 INSERT 后的修饰词前缀
+	// （LOW_PRIORITY / DELAYED / HIGH_PRIORITY / OR），避免把表名或列名
+	// 恰为 ignore 的普通 INSERT 误判为幂等。
+	for i := 1; i < len(tokens); i++ {
+		switch tokens[i] {
+		case "LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "OR":
+			continue
+		case "IGNORE":
+			return true
+		default:
+			i = len(tokens)
+		}
+	}
+	// ON CONFLICT / ON DUPLICATE KEY UPDATE 子句（任意位置，引号内已剔除）
+	for i := 1; i+1 < len(tokens); i++ {
+		if tokens[i] != "ON" {
+			continue
+		}
+		if tokens[i+1] == "CONFLICT" {
+			return true
+		}
+		if i+3 < len(tokens) && tokens[i+1] == "DUPLICATE" && tokens[i+2] == "KEY" && tokens[i+3] == "UPDATE" {
 			return true
 		}
 	}
 	return false
+}
+
+// unquotedUpperTokens 把语句转成去引号/去注释后的大写词元序列：引号内的
+// 内容整体丢弃（避免值字面量里的 "ON CONFLICT" 等被当子句关键字）。
+func unquotedUpperTokens(stmt string) []string {
+	var b strings.Builder
+	for i := 0; i < len(stmt); {
+		switch {
+		case stmt[i] == '-' && i+1 < len(stmt) && stmt[i+1] == '-',
+			stmt[i] == '#':
+			if j := strings.IndexByte(stmt[i:], '\n'); j >= 0 {
+				i += j + 1
+			} else {
+				i = len(stmt)
+			}
+			b.WriteByte(' ')
+		case stmt[i] == '/' && i+1 < len(stmt) && stmt[i+1] == '*':
+			end := strings.Index(stmt[i+2:], "*/")
+			if end < 0 {
+				i = len(stmt)
+			} else {
+				i += 2 + end + 2
+			}
+			b.WriteByte(' ')
+		case sqltext.IsQuote(stmt[i]):
+			i = sqltext.SkipQuoted(stmt, i) + 1
+			b.WriteByte(' ')
+		default:
+			c := stmt[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+				b.WriteByte(c)
+			} else {
+				b.WriteByte(' ')
+			}
+			i++
+		}
+	}
+	return strings.Fields(strings.ToUpper(b.String()))
 }
 
 // pgSQLStater 是 *pgconn.PgError 的局部接口投影：不 import pgx（本模块零
@@ -373,46 +519,96 @@ type pgSQLStater interface {
 	SQLState() string
 }
 
-// ignorablePGCodes 是「重复执行可跳过」的 PostgreSQL SQLSTATE 白名单：
+// ignorablePGDDLCodes 是「DDL 重复对象/缺失对象可跳过」的 PostgreSQL SQLSTATE
+// 白名单（唯一键冲突 23505 不在此列——数据语句唯一冲突按显式幂等 INSERT 单独
+// 判定）：
 //
 //	42P07 duplicate_table（建表已存在）
-//	42P01 undefined_table（DROP 不存在的表）
+//	42P01 undefined_table（DROP 不存在的表/序列）
 //	42701 duplicate_column（加列已存在）
 //	42710 duplicate_object（CREATE OR REPLACE 之外的重复对象）
-//	23505 unique_violation（幂等 INSERT 撞唯一键）
-var ignorablePGCodes = map[string]bool{
+var ignorablePGDDLCodes = map[string]bool{
 	"42P07": true,
 	"42P01": true,
 	"42701": true,
 	"42710": true,
-	"23505": true,
 }
 
-// ignorableMySQLNumbers 是「重复执行可跳过」的 MySQL 错误号白名单：
+// ignorableMySQLDDLNumbers 是「DDL 重复对象/缺失对象可跳过」的 MySQL 错误号
+// 白名单（1062 唯一键冲突不在此列）：
 //
 //	1050 Table 'x' already exists
 //	1060 Duplicate column name
 //	1061 Duplicate key name
-//	1062 Duplicate entry
 //	1091 Can't DROP ... ; check that column/key exists
-var ignorableMySQLNumbers = map[uint16]bool{
+var ignorableMySQLDDLNumbers = map[uint16]bool{
 	1050: true,
 	1060: true,
 	1061: true,
-	1062: true,
 	1091: true,
 }
 
-// isIgnorableTyped 是类型化主判（#96）：码命中白名单才算，未命中**不**回落
-// 文案（由调用方统一兜底）——类型可辨而码不在白名单的（如 PG 42601 语法错）
-// 恰是必须显式报错的形态。
-func isIgnorableTyped(err error) bool {
+// 唯一键冲突码（仅显式幂等 INSERT 可跳过）：
+const (
+	pgUniqueViolationSQLState    = "23505"
+	mysqlDuplicateEntryErrNumber = 1062
+)
+
+var ddlIgnorableNeedles = []string{
+	"already exists",
+	"duplicate column name",
+	"duplicate key name",
+	"unknown index",
+	"check that column/key exists",
+	"check that it exists",
+	"duplicate table",
+	"duplicate index",
+	"relation already exists",
+	"already been created",
+}
+
+var uniqueConflictNeedles = []string{
+	"duplicate entry",
+	"duplicate key",
+	"unique constraint failed",
+}
+
+// isDDLDuplicateObjectError 判断 err 是否为 DDL 重复/缺失对象类错误。
+func isDDLDuplicateObjectError(err error) bool {
+	if err == nil {
+		return false
+	}
 	var pg pgSQLStater
-	if errors.As(err, &pg) && ignorablePGCodes[pg.SQLState()] {
+	if errors.As(err, &pg) && ignorablePGDDLCodes[pg.SQLState()] {
 		return true
 	}
-	if n, ok := mysqlErrorNumber(err); ok {
-		return ignorableMySQLNumbers[n]
+	if n, ok := mysqlErrorNumber(err); ok && ignorableMySQLDDLNumbers[n] {
+		return true
+	}
+	return containsAnyNeedle(err.Error(), ddlIgnorableNeedles)
+}
+
+// isUniqueConflictError 判断 err 是否为唯一键冲突（只在显式幂等 INSERT 上放行）。
+func isUniqueConflictError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pg pgSQLStater
+	if errors.As(err, &pg) && pg.SQLState() == pgUniqueViolationSQLState {
+		return true
+	}
+	if n, ok := mysqlErrorNumber(err); ok && n == mysqlDuplicateEntryErrNumber {
+		return true
+	}
+	return containsAnyNeedle(err.Error(), uniqueConflictNeedles)
+}
+
+func containsAnyNeedle(msg string, needles []string) bool {
+	lower := strings.ToLower(msg)
+	for _, needle := range needles {
+		if strings.Contains(lower, needle) {
+			return true
+		}
 	}
 	return false
 }

@@ -13,13 +13,18 @@
 //     直接以 ErrNoTenant 失败（fail-closed：缺声明拒绝执行，绝不静默落入
 //     Default 桶或全可见）；显式租户桶用 NewContext(ctx, Default) /
 //     NewContext(ctx, "") 声明；
+//   - Schema 缺失（裸 Table(...).Update(map)/Updates(map)/Create(map) 等
+//     无模型语句）或显式 Table 与模型 schema 表不一致（如
+//     Model(&Global{}).Table("tenant_rows")）同样以 ErrNoTenant fail-closed：
+//     无法确认目标表是否有租户列时绝不放行，须显式 WithoutScope 逃生；
 //   - 显式逃生门 WithoutScope（跨租户对账/清理，调用方注释写明理由）；
 //   - 软删除谓词同事注入：表带 deleted_at 列且 ctx 未 WithDeleted ⇒
 //     deleted_at IS NULL；逃生门 WithDeleted 供清理/恢复/取证面；
 //   - Create 回填：tenant_id 零值时从 ctx 归一值回填，显式写入优先（显式
 //     写入同样要求 ctx 有租户，否则须 WithoutScope）；
 //   - 注册 fail-loud：回调重名/失败即返回 error——回调缺失 = 租户隔离
-//     静默失效，必须拒绝半注册状态启动；
+//     静默失效，必须拒绝半注册状态启动；注册中途失败会摘除已注册回调并
+//     撤销登记，不留半注册状态；
 //   - Raw/Exec 裸 SQL 不经过回调：裸 SQL 站点的租户条件须手工拼（与
 //     scoper 相同的治理口径声明）。
 //
