@@ -12,6 +12,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/oekit/gormx"
 	bizerrors "github.com/oekit/pkg/errors"
+	"gorm.io/gorm"
 )
 
 // splitCases 固化 SplitStatements 的切分规则（与既有消费方 DdlService.splitStatements 同规则）。
@@ -56,11 +57,11 @@ func TestSplitStatements(t *testing.T) {
 
 func TestIsIgnorableError(t *testing.T) {
 	ignorable := []string{
-		"Error 1062: Duplicate entry 'x' for key 'uk'",
 		"Error 1060: Duplicate column name 'c'",
 		"Error 1061: Duplicate key name 'i'",
 		"Error 1091: check that column/key exists",
 		"Error 1091: Unknown index 'i'",
+		"Error 1050: Table 't' already exists",
 		`ERROR: relation "a" already exists (SQLSTATE 42P07)`,
 		"duplicate table",
 		"already been created",
@@ -71,6 +72,12 @@ func TestIsIgnorableError(t *testing.T) {
 		}
 	}
 	fatal := []string{
+		// 唯一键冲突不再由语句无关的 IsIgnorableError 放行（仅显式幂等 INSERT
+		// 经语句级分派才可跳过）。
+		"Error 1062: Duplicate entry 'x' for key 'uk'",
+		"duplicate entry",
+		"duplicate key value violates unique constraint",
+		"UNIQUE constraint failed: t.email",
 		"syntax error near 'x'",
 		"connection refused",
 		"Access denied for user",
@@ -79,6 +86,53 @@ func TestIsIgnorableError(t *testing.T) {
 		if IsIgnorableError(errString(msg)) {
 			t.Fatalf("IsIgnorableError(%q) = true, want false", msg)
 		}
+	}
+}
+
+// TestIsIgnorableStatementError 语句类型分派：DDL 重复对象码可跳过；唯一键
+// 冲突仅显式幂等 INSERT 放行，普通 INSERT/UPDATE/DELETE 与 DDL 上的唯一
+// 冲突一律失败。
+func TestIsIgnorableStatementError(t *testing.T) {
+	mysqlDup := func() error { return &mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'x' for key 'uk'"} }
+	pgDup := func() error {
+		return &fakePgError{code: "23505", msg: "duplicate key value violates unique constraint"}
+	}
+	cases := []struct {
+		name string
+		stmt string
+		err  error
+		want bool
+	}{
+		{"DDL CREATE 重复表 PG", "CREATE TABLE t (id INT)", &fakePgError{code: "42P07", msg: "lokalisierte Meldung"}, true},
+		{"DDL CREATE 重复表 MySQL", "CREATE TABLE t (id INT)", &mysql.MySQLError{Number: 1050, Message: "lokalisierte Meldung"}, true},
+		{"DDL ALTER 重复列 PG", "ALTER TABLE t ADD COLUMN c INT", &fakePgError{code: "42701", msg: "lokalisierte Meldung"}, true},
+		{"DDL DROP 缺表 PG", "DROP TABLE t", &fakePgError{code: "42P01", msg: "lokalisierte Meldung"}, true},
+		{"DDL ALTER 缺索引 MySQL", "ALTER TABLE t DROP INDEX i", &mysql.MySQLError{Number: 1091, Message: "lokalisierte Meldung"}, true},
+		{"DDL CREATE UNIQUE INDEX 撞唯一冲突 PG 失败", "CREATE UNIQUE INDEX uk ON t (email)", &fakePgError{code: "23505", msg: "lokalisierte Meldung"}, false},
+		{"DDL CREATE UNIQUE INDEX 撞唯一冲突 MySQL 失败", "CREATE UNIQUE INDEX uk ON t (email)", &mysql.MySQLError{Number: 1062, Message: "lokalisierte Meldung"}, false},
+		{"DDL 语法错失败", "CREATE TABLE t", &fakePgError{code: "42601", msg: "syntax error"}, false},
+		{"INSERT IGNORE MySQL 唯一冲突放行", "INSERT IGNORE INTO t (email) VALUES ('a')", mysqlDup(), true},
+		{"INSERT OR IGNORE SQLite 唯一冲突放行", "INSERT OR IGNORE INTO t (email) VALUES ('a')", errors.New("UNIQUE constraint failed: t.email"), true},
+		{"INSERT ON CONFLICT PG 唯一冲突放行", "INSERT INTO t (email) VALUES ('a') ON CONFLICT DO NOTHING", pgDup(), true},
+		{"INSERT ON DUPLICATE KEY UPDATE MySQL 唯一冲突放行", "INSERT INTO t (email) VALUES ('a') ON DUPLICATE KEY UPDATE email = VALUES(email)", mysqlDup(), true},
+		{"前导注释不影响幂等 INSERT 判定", "-- 幂等插入\nINSERT IGNORE INTO t (email) VALUES ('a')", mysqlDup(), true},
+		{"普通 INSERT PG 唯一冲突失败", "INSERT INTO t (email) VALUES ('a')", pgDup(), false},
+		{"普通 INSERT MySQL 唯一冲突失败", "INSERT INTO t (email) VALUES ('a')", mysqlDup(), false},
+		{"普通 INSERT 字面量含 ON CONFLICT 不放行", "INSERT INTO t (note) VALUES ('ON CONFLICT DO NOTHING')", pgDup(), false},
+		{"UPDATE PG 唯一冲突失败", "UPDATE t SET email = 'a' WHERE id = 2", pgDup(), false},
+		{"UPDATE MySQL 唯一冲突失败", "UPDATE t SET email = 'a' WHERE id = 2", mysqlDup(), false},
+		{"DELETE PG 唯一冲突失败", "DELETE FROM t WHERE id = 1", pgDup(), false},
+		{"DELETE MySQL 唯一冲突失败", "DELETE FROM t WHERE id = 1", mysqlDup(), false},
+		{"UPDATE 遇 DDL 类文案也不跳过", "UPDATE t SET note = 'x'", errors.New("duplicate column name: note"), false},
+		{"幂等 INSERT 遇非唯一错误仍失败", "INSERT IGNORE INTO t (email) VALUES ('a')", &fakePgError{code: "42501", msg: "permission denied"}, false},
+		{"nil 错误", "CREATE TABLE t (id INT)", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isIgnorableStatementError(tc.stmt, tc.err); got != tc.want {
+				t.Fatalf("isIgnorableStatementError(%q, %v) = %v, want %v", tc.stmt, tc.err, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -219,12 +273,23 @@ func (e *fakePgError) SQLState() string { return e.code }
 // Message 用非英文模拟文案漂移（驱动升级/本地化/proxy 改写）——文案兜底
 // needles 全部失配，命中的只能是类型化的 Number 字段路径。
 func TestIsIgnorableError_MySQLTypedPath(t *testing.T) {
-	ignorable := []uint16{1050, 1060, 1061, 1062, 1091}
-	for _, n := range ignorable {
+	ignorableDDL := []uint16{1050, 1060, 1061, 1091}
+	for _, n := range ignorableDDL {
 		err := &mysql.MySQLError{Number: n, Message: "lokalisierte Fehlermeldung"}
 		if !IsIgnorableError(err) {
-			t.Errorf("MySQL 错误号 %d 应经类型化路径判为可忽略", n)
+			t.Errorf("MySQL DDL 错误号 %d 应经类型化路径判为可忽略", n)
 		}
+	}
+	// 1062 是唯一键冲突：语句无关面不再放行（仅显式幂等 INSERT 可跳过）。
+	dup := &mysql.MySQLError{Number: 1062, Message: "lokalisierte Fehlermeldung"}
+	if IsIgnorableError(dup) {
+		t.Error("MySQL 1062 不应再由 IsIgnorableError 无条件下放行")
+	}
+	if !isIgnorableStatementError("INSERT IGNORE INTO t (id) VALUES (1)", dup) {
+		t.Error("显式幂等 INSERT 上的 MySQL 1062 应判为可忽略")
+	}
+	if isIgnorableStatementError("UPDATE t SET id = 1 WHERE id = 2", dup) {
+		t.Error("UPDATE 上的 MySQL 1062 必须判为致命")
 	}
 	// 负例：致命错误号不得因文案巧合被放过（数字不匹配任何 needle）
 	for _, n := range []uint16{1064 /*syntax*/, 1146 /*no table*/, 1045 /*access denied*/} {
@@ -233,19 +298,34 @@ func TestIsIgnorableError_MySQLTypedPath(t *testing.T) {
 		}
 	}
 	// 错误链穿透：gorm/调用方的 %w 包装层
-	wrapped := bizerrors.Wrapf(&mysql.MySQLError{Number: 1062, Message: "x"}, "exec ddl")
-	if !IsIgnorableError(wrapped) {
-		t.Error("errors 链上的 *MySQLError 应被命中")
+	wrappedDDL := bizerrors.Wrapf(&mysql.MySQLError{Number: 1050, Message: "x"}, "exec ddl")
+	if !IsIgnorableError(wrappedDDL) {
+		t.Error("errors 链上的 DDL *MySQLError 应被命中")
+	}
+	wrappedDup := bizerrors.Wrapf(&mysql.MySQLError{Number: 1062, Message: "x"}, "exec dml")
+	if !isIgnorableStatementError("INSERT IGNORE INTO t (id) VALUES (1)", wrappedDup) {
+		t.Error("errors 链上的幂等 INSERT 1062 应被语句级判定命中")
 	}
 }
 
 // TestIsIgnorableError_PGTypedPath PG SQLSTATE 类型化路径（#96）：
 // 白名单码全命中、非白名单码（语法错/外键/权限）不误判。
 func TestIsIgnorableError_PGTypedPath(t *testing.T) {
-	for _, code := range []string{"42P07", "42P01", "42701", "42710", "23505"} {
+	for _, code := range []string{"42P07", "42P01", "42701", "42710"} {
 		if !IsIgnorableError(&fakePgError{code: code, msg: "lokalisierte Meldung"}) {
-			t.Errorf("SQLSTATE %s 应经类型化路径判为可忽略", code)
+			t.Errorf("PG DDL SQLSTATE %s 应经类型化路径判为可忽略", code)
 		}
+	}
+	// 23505 是唯一键冲突：语句无关面不再放行（仅显式幂等 INSERT 可跳过）。
+	dup := &fakePgError{code: "23505", msg: "lokalisierte Meldung"}
+	if IsIgnorableError(dup) {
+		t.Error("SQLSTATE 23505 不应再由 IsIgnorableError 无条件下放行")
+	}
+	if !isIgnorableStatementError("INSERT INTO t (id) VALUES (1) ON CONFLICT DO NOTHING", dup) {
+		t.Error("显式幂等 INSERT 上的 SQLSTATE 23505 应判为可忽略")
+	}
+	if isIgnorableStatementError("DELETE FROM t WHERE id = 1", dup) {
+		t.Error("DELETE 上的 SQLSTATE 23505 必须判为致命")
 	}
 	for _, code := range []string{"42601" /*syntax*/, "23503" /*fk*/, "42501" /*priv*/} {
 		if IsIgnorableError(&fakePgError{code: code, msg: "schwerer Fehler"}) {
@@ -253,9 +333,13 @@ func TestIsIgnorableError_PGTypedPath(t *testing.T) {
 		}
 	}
 	// 包装链穿透
-	wrapped := bizerrors.Wrapf(&fakePgError{code: "42P07", msg: "x"}, "migrate")
-	if !IsIgnorableError(wrapped) {
+	wrappedDDL := bizerrors.Wrapf(&fakePgError{code: "42P07", msg: "x"}, "migrate")
+	if !IsIgnorableError(wrappedDDL) {
 		t.Error("errors 链上的 SQLStater 应被命中")
+	}
+	wrappedDup := bizerrors.Wrapf(&fakePgError{code: "23505", msg: "x"}, "migrate")
+	if !isIgnorableStatementError("INSERT IGNORE INTO t (id) VALUES (1)", wrappedDup) {
+		t.Error("errors 链上的幂等 INSERT 23505 应被语句级判定命中")
 	}
 }
 
@@ -268,6 +352,79 @@ func TestIsIgnorableError_TypedMissDoesNotLeakIntoText(t *testing.T) {
 	if !IsIgnorableError(err) {
 		t.Error("类型化未命中不应吞掉文案兜底")
 	}
+}
+
+// TestRunDataUniqueConflictSemantics 端到端（sqlite）：数据语句唯一冲突
+// 不再被一律跳过——UPDATE/普通 INSERT 撞唯一键必须失败并保留原数据；显式
+// 幂等 INSERT 上的唯一冲突仍按语句级分派放行。
+func TestRunDataUniqueConflictSemantics(t *testing.T) {
+	setup := func(t *testing.T) *gorm.DB {
+		t.Helper()
+		db := openMigrateTestDB(t)
+		install := fstest.MapFS{"ddl/mysql/setup.sql": &fstest.MapFile{Data: []byte(
+			"CREATE TABLE t_uniq (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE);\n" +
+				"INSERT INTO t_uniq (id, email) VALUES (1, 'a@e.com'), (2, 'b@e.com');\n")}}
+		if err := RunContext(context.Background(), db, Options{
+			Target: "mysql", Install: []string{"setup.sql"}, FS: install, Root: "ddl",
+		}); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+		return db
+	}
+	runStmt := func(t *testing.T, db *gorm.DB, stmt string) error {
+		t.Helper()
+		fsys := fstest.MapFS{"ddl/mysql/stmt.sql": &fstest.MapFile{Data: []byte(stmt + ";")}}
+		return RunContext(context.Background(), db, Options{
+			Target: "mysql", Install: []string{"stmt.sql"}, FS: fsys, Root: "ddl",
+		})
+	}
+
+	t.Run("UPDATE 唯一冲突失败", func(t *testing.T) {
+		db := setup(t)
+		err := runStmt(t, db, "UPDATE t_uniq SET email = 'a@e.com' WHERE id = 2")
+		if err == nil {
+			t.Fatal("UPDATE 撞唯一键必须失败（不得静默跳过）")
+		}
+		var email string
+		if qerr := db.Raw("SELECT email FROM t_uniq WHERE id = 2").Scan(&email).Error; qerr != nil {
+			t.Fatal(qerr)
+		}
+		if email != "b@e.com" {
+			t.Fatalf("UPDATE 失败后原数据应保持不变, got %q", email)
+		}
+	})
+
+	t.Run("普通 INSERT 唯一冲突失败", func(t *testing.T) {
+		db := setup(t)
+		err := runStmt(t, db, "INSERT INTO t_uniq (id, email) VALUES (3, 'a@e.com')")
+		if err == nil {
+			t.Fatal("普通 INSERT 撞唯一键必须失败（仅显式幂等 INSERT 放行）")
+		}
+		var count int64
+		if qerr := db.Raw("SELECT COUNT(*) FROM t_uniq").Scan(&count).Error; qerr != nil {
+			t.Fatal(qerr)
+		}
+		if count != 2 {
+			t.Fatalf("失败 INSERT 不应落库, rows=%d", count)
+		}
+	})
+
+	t.Run("显式幂等 INSERT 唯一冲突放行", func(t *testing.T) {
+		db := setup(t)
+		// 冲突目标是 id，但唯一冲突发生在 email：SQLite 仍报 UNIQUE constraint
+		// failed；语句显式带 ON CONFLICT 属幂等 INSERT，按分派跳过。
+		err := runStmt(t, db, "INSERT INTO t_uniq (id, email) VALUES (3, 'a@e.com') ON CONFLICT(id) DO NOTHING")
+		if err != nil {
+			t.Fatalf("显式幂等 INSERT 的唯一冲突应跳过, got %v", err)
+		}
+		var count int64
+		if qerr := db.Raw("SELECT COUNT(*) FROM t_uniq").Scan(&count).Error; qerr != nil {
+			t.Fatal(qerr)
+		}
+		if count != 2 {
+			t.Fatalf("跳过后不应新增行, rows=%d", count)
+		}
+	})
 }
 
 // captureMigrateLog 重定向标准库 log 输出（logx Delegating 缺省后端），

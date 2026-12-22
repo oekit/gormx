@@ -33,9 +33,12 @@ var ErrSequenceRepairUnsupported = errors.New("gormx: 序列对齐仅支持 post
 // RepairSequences 对给定 GORM 连接（须为 PG）做序列对齐，返回被修复的
 // 表清单（空 = 全部健康）。幂等：可每次启动调用，健康序列零动作。
 //
-// 实现：pg_depend 枚举全部 serial/identity 序列及其归属列；每序列读
+// 实现：pg_depend 枚举全部 serial/identity 序列及其归属列（serial 的依赖
+// 类型为 'a'，identity 列序列为 'i'，两者都要纳入）；每序列读
 // last_value/is_called 得 next；next <= 该列 max(id) 即 setval(max+1, false)
 // （is_called=false 语义：下一个 nextval 恰好发 max+1）。空表 max=0 跳过。
+// 序列/表的 schema 名随枚举结果一并取出，state/maxID/setval 全部按
+// schema 限定引用，不依赖 search_path（防同表名跨 schema 改错对象）。
 //
 // 并发 DDL 下尽力而为：枚举是快照，逐序列读取/回写之间其他会话可能 DROP
 // 表/序列（42P01 relation does not exist，或查询得零行）。这类「已消失」
@@ -55,11 +58,15 @@ func RepairSequences(ctx context.Context, db *gorm.DB) ([]string, error) {
 	return repairSequences(ctx, pgSeqCatalog{db: db})
 }
 
-// seqPair 是 pg_depend 枚举出的一行：序列名 + 归属表/列。
+// seqPair 是 pg_depend 枚举出的一行：序列（含所属 schema）+ 归属表（含所属
+// schema）/列。seq schema 与 table schema 分开保存：ALTER SEQUENCE SET SCHEMA
+// 后序列可位于与表不同的 schema。
 type seqPair struct {
-	Seq   string
-	Table string
-	Col   string
+	SeqSchema   string
+	Seq         string
+	TableSchema string
+	Table       string
+	Col         string
 }
 
 // seqCatalog 是 RepairSequences 的查询面（单测可注入 fake）：并发 DDL 竞态
@@ -69,58 +76,70 @@ type seqCatalog interface {
 	// list 枚举全部 serial/identity 序列及其归属表/列。
 	list(ctx context.Context) ([]seqPair, error)
 	// state 返回序列当前状态：isCalled=false 时 lastValue 即下一待发值。
-	state(ctx context.Context, seq string) (lastValue int64, isCalled bool, err error)
+	state(ctx context.Context, schema, seq string) (lastValue int64, isCalled bool, err error)
 	// maxID 返回归属列当前最大值（空表 0）。
-	maxID(ctx context.Context, table, col string) (int64, error)
+	maxID(ctx context.Context, schema, table, col string) (int64, error)
 	// setVal 把序列设为 value 且 is_called=false（下一 nextval 恰好发 value）。
-	setVal(ctx context.Context, seq string, value int64) error
+	setVal(ctx context.Context, schema, seq string, value int64) error
 }
 
 // pgSeqCatalog 是 seqCatalog 的 PG 生产实现。
 type pgSeqCatalog struct{ db *gorm.DB }
 
+// pgListSequencesSQL 枚举 serial（deptype='a'）与 identity（deptype='i'）
+// 序列及其归属表/列，并带出序列与表各自的 schema 名。classid/refclassid
+// 限定 pg_class，避免把序列对 namespace 等其它 catalog 的依赖误连进来。
+const pgListSequencesSQL = `
+	SELECT ns.nspname AS seq_schema, s.relname AS seq,
+	       nt.nspname AS table_schema, t.relname AS "table", a.attname AS col
+	FROM pg_class s
+	JOIN pg_depend d ON d.objid = s.oid
+		AND d.deptype IN ('a','i')
+		AND d.classid = 'pg_class'::regclass
+		AND d.refclassid = 'pg_class'::regclass
+	JOIN pg_class t ON t.oid = d.refobjid
+	JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
+	JOIN pg_namespace ns ON ns.oid = s.relnamespace
+	JOIN pg_namespace nt ON nt.oid = t.relnamespace
+	WHERE s.relkind = 'S'`
+
 func (c pgSeqCatalog) list(ctx context.Context) ([]seqPair, error) {
 	var pairs []seqPair
-	if err := c.db.WithContext(ctx).Raw(`
-		SELECT s.relname AS seq, t.relname AS "table", a.attname AS col
-		FROM pg_class s
-		JOIN pg_depend d ON d.objid = s.oid AND d.deptype = 'a'
-		JOIN pg_class t ON t.oid = d.refobjid
-		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
-		WHERE s.relkind = 'S'`).Scan(&pairs).Error; err != nil {
+	if err := c.db.WithContext(ctx).Raw(pgListSequencesSQL).Scan(&pairs).Error; err != nil {
 		return nil, err
 	}
 	return pairs, nil
 }
 
-func (c pgSeqCatalog) state(ctx context.Context, seq string) (int64, bool, error) {
+func (c pgSeqCatalog) state(ctx context.Context, schema, seq string) (int64, bool, error) {
 	var lastValue int64
 	var isCalled bool
 	if err := c.db.WithContext(ctx).Raw(
-		fmt.Sprintf(`SELECT last_value, is_called FROM %s`, quoteIdent(seq))).
+		fmt.Sprintf(`SELECT last_value, is_called FROM %s`, quoteQualifiedIdent(schema, seq))).
 		Row().Scan(&lastValue, &isCalled); err != nil {
 		return 0, false, err
 	}
 	return lastValue, isCalled, nil
 }
 
-func (c pgSeqCatalog) maxID(ctx context.Context, table, col string) (int64, error) {
+func (c pgSeqCatalog) maxID(ctx context.Context, schema, table, col string) (int64, error) {
 	var maxID int64
 	if err := c.db.WithContext(ctx).Raw(
 		fmt.Sprintf(`SELECT COALESCE(MAX(%s), 0) FROM %s`,
-			quoteIdent(col), quoteIdent(table))).
+			quoteIdent(col), quoteQualifiedIdent(schema, table))).
 		Row().Scan(&maxID); err != nil {
 		return 0, err
 	}
 	return maxID, nil
 }
 
-func (c pgSeqCatalog) setVal(ctx context.Context, seq string, value int64) error {
-	// setval 首参是序列名文本（regclass 字面量形态，非标识符——双引号钉
-	// 会被当列名解析报错）；参数绑定交给 pgx 转义。setval(max+1, false)
-	// 语义：下一个 nextval 恰好发 max+1。
+func (c pgSeqCatalog) setVal(ctx context.Context, schema, seq string, value int64) error {
+	// setval 首参是序列名文本（regclass 输入形态）；带 schema 的限定名经
+	// quoteQualifiedIdent 逐段双引号钉住后作为参数绑定交给驱动转义，避免依赖
+	// search_path 改错同名的其它 schema 序列。setval(max+1, false) 语义：
+	// 下一个 nextval 恰好发 max+1。
 	return c.db.WithContext(ctx).Exec(
-		`SELECT setval(?, ?, false)`, seq, value).Error
+		`SELECT setval(?, ?, false)`, quoteQualifiedIdent(schema, seq), value).Error
 }
 
 // repairSequences 是 RepairSequences 的注入内核：逐序列读状态/最大值并按需
@@ -133,7 +152,7 @@ func repairSequences(ctx context.Context, cat seqCatalog) ([]string, error) {
 
 	var repaired []string
 	for _, p := range pairs {
-		lastValue, isCalled, err := cat.state(ctx, p.Seq)
+		lastValue, isCalled, err := cat.state(ctx, p.SeqSchema, p.Seq)
 		if err != nil {
 			if isVanishedSequence(err) {
 				continue
@@ -145,7 +164,7 @@ func repairSequences(ctx context.Context, cat seqCatalog) ([]string, error) {
 			next = lastValue + 1
 		}
 		// 表当前最大 id（空表 0 → 无需修复）。
-		maxID, err := cat.maxID(ctx, p.Table, p.Col)
+		maxID, err := cat.maxID(ctx, p.TableSchema, p.Table, p.Col)
 		if err != nil {
 			if isVanishedSequence(err) {
 				continue
@@ -155,7 +174,7 @@ func repairSequences(ctx context.Context, cat seqCatalog) ([]string, error) {
 		if maxID == 0 || next > maxID {
 			continue
 		}
-		if err := cat.setVal(ctx, p.Seq, maxID+1); err != nil {
+		if err := cat.setVal(ctx, p.SeqSchema, p.Seq, maxID+1); err != nil {
 			if isVanishedSequence(err) {
 				continue
 			}
@@ -194,6 +213,16 @@ func isVanishedSequence(err error) bool {
 		return true
 	}
 	return strings.Contains(err.Error(), "(SQLSTATE "+pgUndefinedTableSQLState+")")
+}
+
+// quoteQualifiedIdent 生成 schema 限定标识符（`"schema"."name"`）；schema
+// 为空时退回单段引用（测试/无 schema 场景）。setval 的 regclass 文本参数同样
+// 接受该双引号限定形态。
+func quoteQualifiedIdent(schema, name string) string {
+	if schema == "" {
+		return quoteIdent(name)
+	}
+	return quoteIdent(schema) + "." + quoteIdent(name)
 }
 
 // quoteIdent 双引号钉标识符（来自 pg_catalog，天然可信；仍按 PG 规则转义
