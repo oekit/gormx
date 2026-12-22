@@ -42,14 +42,15 @@ type Config struct {
 	SkipProbe bool
 }
 
-// Option 配置 Open 的行为（函数选项模式）。根包 OpenOption 以其为底层
+// ConfigOption 配置 Open 的行为（函数选项模式）。根包 OpenOption 以其为底层
 // 类型（type OpenOption func(*openConfig)，openConfig 为 Config 的别名）。
-type Option func(*Config)
+// 命名按仓规 XxxOption（禁止裸 Option，避免多包 co-import 冲突）。
+type ConfigOption func(*Config)
 
 // Parse 应用 opts 一次并返回解析后的配置快照。nil 选项被跳过（与历史
 // HasSkipProbe 的 nil 容忍口径一致；根包入口此前直接调用 opt(cfg)，但
 // 无调用方依赖 nil panic）。
-func Parse(opts ...Option) *Config {
+func Parse(opts ...ConfigOption) *Config {
 	cfg := &Config{}
 	for _, opt := range opts {
 		if opt != nil {

@@ -70,9 +70,9 @@ func Open(dsn string, opts ...gormx.OpenOption) (*gorm.DB, error) {
 // 入口只解析一次，逐节点探活与最终装配复用同一快照，避免 OpenOption
 // 副作用重复执行（#deep-1222）。
 func parseOpenOptions(opts ...gormx.OpenOption) *openconfig.Config {
-	converted := make([]openconfig.Option, len(opts))
+	converted := make([]openconfig.ConfigOption, len(opts))
 	for i, opt := range opts {
-		converted[i] = openconfig.Option(opt)
+		converted[i] = openconfig.ConfigOption(opt)
 	}
 	return openconfig.Parse(converted...)
 }

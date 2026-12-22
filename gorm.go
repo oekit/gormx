@@ -58,12 +58,12 @@ func parseOpenOptions(opts ...OpenOption) *openConfig {
 }
 
 // toOpenconfigOptions 把根包 OpenOption（func(*openConfig)）转为
-// internal/openconfig.Option（func(*openconfig.Config)）；openConfig 是
+// internal/openconfig.ConfigOption（func(*openconfig.Config)）；openConfig 是
 // openconfig.Config 的别名，底层类型一致，转换零成本。
-func toOpenconfigOptions(opts []OpenOption) []openconfig.Option {
-	out := make([]openconfig.Option, len(opts))
+func toOpenconfigOptions(opts []OpenOption) []openconfig.ConfigOption {
+	out := make([]openconfig.ConfigOption, len(opts))
 	for i, opt := range opts {
-		out[i] = openconfig.Option(opt)
+		out[i] = openconfig.ConfigOption(opt)
 	}
 	return out
 }
