@@ -45,13 +45,13 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 
 ## 本仓承诺
 
-本仓无嵌套模块（仅根 `go.mod`），生产包共 11 个，清单全覆盖。
+本仓无嵌套模块（仅根 `go.mod`），生产包共 12 个，清单全覆盖。
 下表 `since` 列即**承诺起点**（当前级别承诺自哪一版起生效），与
 `api-lifecycle.yaml` 逐行严格一致（`--check-compat-doc` 门禁核对）：
 
 | 包 | 级别 | since | 说明 |
 |---|---|---|---|
-| `.`（包名 `gormx`） | Stable | v0.17.0 | GORM 客户端封装根包：同一 minor 线内只 additive |
+| `.`（包名 `gormx`） | Stable | v0.21.0 | GORM 客户端封装根包：同一 minor 线内只 additive（v0.21.0 BREAKING 安全默认：默认 Logger 改 Warn、集群副本池字段改 fail-fast） |
 | `crud` | Stable | v0.20.0 | 框架无关 CRUD 泛型 Service/Repository：同一 minor 线内只 additive（v0.20.0 BREAKING 删旧非事务钩子与 WithNotFoundErr） |
 | `gormrepo` | Stable | v0.6.1 | GORM 仓储实现：同一 minor 线内只 additive |
 | `migrate` | Experimental | v0.16.1 | 裸 SQL 建表/升级执行器，不承诺兼容，升级风险自负 |
@@ -62,6 +62,7 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 | `tenant` | Experimental | v0.20.0 | 多租户强制谓词注入（新包），不承诺兼容（v0.20.0 缺租户 fail-closed：FromContext 返回 ok，回调报 ErrNoTenant） |
 | `internal/sqlident` | Experimental | v0.11.14 | internal 白名单正则单源，外部不可 import |
 | `internal/sqltext` | Experimental | v0.11.14 | internal 顶层切分单源，外部不可 import |
+| `internal/openconfig` | Experimental | v0.21.0 | internal OpenOption 解析/装配单源，外部不可 import |
 
 本波无 Deprecated 包，也无已标 `// Deprecated:` 的导出符号，`symbols` 段留空。
 后续符号退役按四件套登记（`since` / `remove` / `reason` / `replacement`），
@@ -82,8 +83,9 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
   gormx/shell.go）。破坏史：v0.8.0 OpenPureGoSQLite 移出根包、v0.9.0
   WithConnectionPool 参数顺序、v0.11.12 审计批（IntSoftDelete.Scan fail-closed
   / 分页溢出回显 / ILIKE LOWER 改写）、v0.14.0 OpenMySQL fail-fast（⚠ 行为面）、
-  v0.16.2 DateBucket MySQL 统一返回文本；v0.17.0 仅 additive。⇒ 承诺自
-  **v0.17.0**（最后行为变更的下一发布版）起算。
+  v0.16.2 DateBucket MySQL 统一返回文本；v0.17.0 仅 additive；v0.21.0
+  BREAKING 安全默认（默认 Logger 改 Warn、集群副本池字段改 fail-fast）。⇒ 承诺自
+  **v0.21.0**（最后 breaking 的下一发布版）起算。
 - **crud**：2 个消费仓 / 12 个生产 import 文件（`oekit/data` 9 +
   `oekit/hertz/crudh` 3），本仓消费面最大。破坏史含 v0.11.12（#154 标识符
   白名单 fail-closed、#155 Page 入口归一）、v0.20.0 BREAKING（删除旧非事务
@@ -110,9 +112,10 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
   `ErrNoTenant`，`since` 记 v0.20.0）；datatypes 有 1 个消费仓（`oekit/data`）
   但 v0.11.3 新落地、判据成熟度低，按「新包默认 Experimental」定级，`since`
   记 v0.11.3——有真实下游且一个 minor 线无破坏，是下一个 Stable 晋升候选。
-- **internal/sqlident / internal/sqltext**：`internal/` 包编译期即禁止模块外
-  import，外部消费方恒为 0 ⇒ **Experimental**，首次随版发布 v0.11.14，
-  `since` 记 v0.11.14。
+- **internal/sqlident / internal/sqltext / internal/openconfig**：`internal/` 包
+  编译期即禁止模块外 import，外部消费方恒为 0 ⇒ **Experimental**；sqlident /
+  sqltext 首次随版发布 v0.11.14，`since` 记 v0.11.14；openconfig 首次随版发布
+  v0.21.0，`since` 记 v0.21.0。
 
 > 口径边界：本表只统计 oekit 工作区内可复算的 Go import。矩阵外的下游若出现，
 > 应先把该仓纳入同一口径统计，再按「有真实下游 + 接口面定型」评估晋升，而不是

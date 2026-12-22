@@ -131,7 +131,7 @@ func TestMySQLCluster_ReadSplitSQLite(t *testing.T) {
 	}
 
 	db, err := assembleCluster(sqlite.Open(masterPath), []gorm.Dialector{sqlite.Open(replicaPath)},
-		silentOpenOpt(), WithGormOptions(&gorm.Config{DisableAutomaticPing: true}))
+		parseOpenOptions(silentOpenOpt(), WithGormOptions(&gorm.Config{DisableAutomaticPing: true})))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,5 +175,40 @@ func TestMySQLCluster_ReadSplitSQLite(t *testing.T) {
 	}
 	if !names["from-master"] || !names["from-tx"] || names["from-replica"] {
 		t.Fatalf("master should contain writes only, got %+v", names)
+	}
+}
+
+// TestOpenMySQLCluster_RejectsReplicaPoolSettings 钉住 #deep-1222：Replicas[i]
+// 的池字段被 dbresolver 静默忽略（构造成功但不生效），现在构造期 fail-fast，
+// 错误点名 replica[i] 与不支持字段（不拨号）。
+func TestOpenMySQLCluster_RejectsReplicaPoolSettings(t *testing.T) {
+	valid := MySQLConfig{Host: "127.0.0.1", Port: 3306, User: "u", DBName: "db"}
+	cases := []struct {
+		name      string
+		mutate    func(*MySQLConfig)
+		wantField string
+	}{
+		{"max_open_conns", func(r *MySQLConfig) { r.MaxOpenConns = 10 }, "MaxOpenConns"},
+		{"max_idle_conns", func(r *MySQLConfig) { r.MaxIdleConns = 5 }, "MaxIdleConns"},
+		{"conn_max_life_min", func(r *MySQLConfig) { r.ConnMaxLifeMin = 30 }, "ConnMaxLifeMin"},
+		{"conn_max_life_negative", func(r *MySQLConfig) { r.ConnMaxLifeMin = -1 }, "ConnMaxLifeMin"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			replica := valid
+			tc.mutate(&replica)
+			_, err := OpenMySQLCluster(MySQLClusterConfig{
+				Master:   valid,
+				Replicas: []MySQLConfig{valid, replica},
+			})
+			if err == nil {
+				t.Fatal("replica 池字段应构造期 fail-fast，不能静默忽略")
+			}
+			for _, want := range []string{"replica[1]", tc.wantField, "unsupported pool field"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("错误应包含 %q, got: %v", want, err)
+				}
+			}
+		})
 	}
 }

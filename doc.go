@@ -34,7 +34,8 @@
 //
 // 默认使用内置 Logger，支持：
 //   - 慢查询阈值：默认 200ms
-//   - 日志级别：默认 Info
+//   - 日志级别：默认 Warn（只记慢查询与错误 SQL；Info 级全量 SQL 含完整
+//     绑定值，需显式 LogMode(logger.Info) 打开并建议配合 WithRedactColumns 脱敏）
 //
 // # 整型软删与业务唯一键共存（gormx#346）
 //

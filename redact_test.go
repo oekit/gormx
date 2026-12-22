@@ -164,7 +164,7 @@ func TestRedactor_EmptyIsNil(t *testing.T) {
 // 敏感值 ***，语句结构保留。
 func TestLogger_TraceRedactsSensitiveColumns(t *testing.T) {
 	buf := captureStdLog(t)
-	l := NewDefaultLogger(WithRedactColumns("password"))
+	l := NewDefaultLogger(WithRedactColumns("password")).LogMode(logger.Info)
 
 	l.Trace(context.Background(), time.Now(), func() (string, int64) {
 		return "UPDATE `config` SET `password`='secret-value' WHERE id = 9", 1
@@ -182,11 +182,11 @@ func TestLogger_TraceRedactsSensitiveColumns(t *testing.T) {
 	}
 }
 
-// TestLogger_TraceNoRedactionByDefault 未配置脱敏时行为不变（值原样——
-// 向后兼容基线，脱敏是 opt-in）。
+// TestLogger_TraceNoRedactionByDefault 未配置脱敏时（显式 Info 级）行为
+// 不变（值原样——向后兼容基线，脱敏是 opt-in；默认 Warn 不输出全量 SQL）。
 func TestLogger_TraceNoRedactionByDefault(t *testing.T) {
 	buf := captureStdLog(t)
-	l := NewDefaultLogger()
+	l := NewDefaultLogger().LogMode(logger.Info)
 
 	l.Trace(context.Background(), time.Now(), func() (string, int64) {
 		return "UPDATE `config` SET `password`='plain' WHERE id = 9", 1
@@ -203,7 +203,7 @@ func TestOpen_WithLoggerRedactionEndToEnd(t *testing.T) {
 	buf := captureStdLog(t)
 	db, err := Open(
 		sqlite.Open("file:"+uuid.New().String()+"?mode=memory&cache=shared"),
-		WithLogger(NewDefaultLogger(WithRedactColumns("password"))),
+		WithLogger(NewDefaultLogger(WithRedactColumns("password")).LogMode(logger.Info)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -236,7 +236,7 @@ func TestOpen_WithLoggerRedactionQuotedValue(t *testing.T) {
 	buf := captureStdLog(t)
 	db, err := Open(
 		sqlite.Open("file:"+uuid.New().String()+"?mode=memory&cache=shared"),
-		WithLogger(NewDefaultLogger(WithRedactColumns("password"))),
+		WithLogger(NewDefaultLogger(WithRedactColumns("password")).LogMode(logger.Info)),
 	)
 	if err != nil {
 		t.Fatal(err)

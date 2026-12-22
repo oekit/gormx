@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/oekit/gormx"
+	"github.com/oekit/gormx/internal/openconfig"
 	"github.com/oekit/gormx/postgresdrv"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -63,5 +64,32 @@ func TestOpenCluster_SkipProbeAssemblesWithoutDial(t *testing.T) {
 	}
 	if err := sqlDB.Close(); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+}
+
+// TestOpenCluster_ParsesOptionsOnce 钉住 #deep-1222：postgresdrv 集群入口
+// 只解析一遍 OpenOption（旧实现 HasSkipProbe 预扫一遍 + 装配 Open 再应用
+// 一遍/多遍 ⇒ 带副作用选项重复执行）。
+func TestOpenCluster_ParsesOptionsOnce(t *testing.T) {
+	const bad = "host=127.0.0.1 port=1 user=u dbname=shop sslmode=disable"
+	count := 0
+	counting := gormx.OpenOption(func(_ *openconfig.Config) { count++ })
+	db, err := postgresdrv.OpenCluster(bad, []string{bad},
+		gormx.WithGormOptions(&gorm.Config{DisableAutomaticPing: true, Logger: logger.Default.LogMode(logger.Silent)}),
+		gormx.WithSkipProbe(),
+		counting,
+	)
+	if err != nil {
+		t.Fatalf("skip probe should assemble without dialing: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db handle: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("OpenOption 应用 %d 次, want 1（入口只解析一次）", count)
 	}
 }
