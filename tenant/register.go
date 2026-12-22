@@ -93,8 +93,9 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		}
 		tenantID, ok := FromContext(tx.Statement.Context)
 		if !ok {
-			_ = tx.AddError(ErrNoTenant)
-			return
+			if err := tx.AddError(ErrNoTenant); err != nil {
+				return // AddError 已把 ErrNoTenant 写入 tx.Error；回调无返回通道，终止当前回调即可
+			}
 		}
 		tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{
 			clause.Eq{Column: clause.Column{Name: cfg.column}, Value: tenantID},
@@ -128,8 +129,9 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		}
 		tenantID, ok := FromContext(tx.Statement.Context)
 		if !ok {
-			_ = tx.AddError(ErrNoTenant)
-			return
+			if err := tx.AddError(ErrNoTenant); err != nil {
+				return // AddError 已把 ErrNoTenant 写入 tx.Error；回调无返回通道，终止当前回调即可
+			}
 		}
 		if v, zero := f.ValueOf(tx.Statement.Context, tx.Statement.ReflectValue); !zero {
 			if s, ok := v.(string); ok && s != "" {
