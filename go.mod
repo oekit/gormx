@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/glebarez/sqlite v1.11.0
 	github.com/google/uuid v1.6.0
-	github.com/oekit/logx v0.16.0
+	github.com/oekit/logx v0.17.0
 	gorm.io/driver/mysql v1.6.0
 	gorm.io/driver/postgres v1.6.3
 	gorm.io/gorm v1.31.2
@@ -36,6 +36,6 @@ require (
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jinzhu/inflection v1.0.0 // indirect
 	github.com/jinzhu/now v1.1.5 // indirect
-	github.com/oekit/pkg v0.85.0
+	github.com/oekit/pkg v0.86.0
 	golang.org/x/text v0.45.0 // indirect
 )
