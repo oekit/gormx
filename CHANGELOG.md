@@ -1,5 +1,10 @@
 
 
+## [v0.20.0] — 2026-12-22
+
+- BREAKING(crud): 删除旧非事务钩子 SetBeforeUpdate/SetAfterUpdate/SetBeforeDelete/SetAfterDelete 与 WithNotFoundErr（仅保留事务感知 Tx 钩子与 WithErrMapper 唯一错误映射入口）
+BREAKING(tenant): 缺失租户上下文由隐式回落 Default 改为 fail-closed——FromContext 改返回 (string, bool)、新增 Lookup 与 ErrNoTenant，Query/Update/Delete/Create 回调无租户时报错（显式 Default 桶经 NewContext）
+
 ## [v0.19.0] — 2026-12-20
 
 - feat: 新增 MySQL/PostgreSQL 主从入口（OpenMySQLCluster / OpenMySQLClusterDSN / postgresdrv.OpenCluster）——逐节点校验与探活聚合、dbresolver 读写分拆（#383）
