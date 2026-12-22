@@ -1,5 +1,11 @@
 
 
+## [v0.21.0] — 2026-12-22
+
+- BREAKING: NewDefaultLogger/Open 默认日志级别 Info→Warn（缺省不再打印含完整绑定值的全量 SQL；需要 Info 显式 LogMode(logger.Info) 并建议 WithRedactColumns）
+fix(cluster): OpenMySQLCluster 对 Replicas[i] 的 MaxOpenConns/MaxIdleConns/ConnMaxLifeMin 构造期 fail-fast（此前被 dbresolver 静默忽略）
+refactor: OpenOption 解析单次化（internal/openconfig 单源，修复 HasSkipProbe/驱动入口二次应用选项副作用）
+
 ## [v0.20.0] — 2026-12-22
 
 - BREAKING(crud): 删除旧非事务钩子 SetBeforeUpdate/SetAfterUpdate/SetBeforeDelete/SetAfterDelete 与 WithNotFoundErr（仅保留事务感知 Tx 钩子与 WithErrMapper 唯一错误映射入口）
