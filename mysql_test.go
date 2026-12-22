@@ -187,7 +187,7 @@ func TestProbeConn_FailureClosesPool(t *testing.T) {
 func TestWithSkipProbe_OptionWiring(t *testing.T) {
 	oc := &openConfig{}
 	WithSkipProbe()(oc)
-	if !oc.skipProbe {
+	if !oc.SkipProbe {
 		t.Fatal("WithSkipProbe 必须置位 skipProbe")
 	}
 }

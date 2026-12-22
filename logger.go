@@ -26,8 +26,9 @@ type LoggerOption func(*Logger)
 // 命中列名（大小写/引号不敏感）的绑定值替换为 ***，语句结构保留。
 //
 // 覆盖 UPDATE/DELETE 的 SET/WHERE 赋值与 INSERT 元组（含多行）；明细与
-// 边界见 redactor 文档。GORM Info 级日志含完整绑定值——password/token/
-// request_body 等敏感列应配置脱敏，而不是整体关掉 SQL 日志（丢排障价值）。
+// 边界见 redactor 文档。默认 Logger 为 Warn 级别不会输出全量 SQL；显式
+// 打开 Info 级排障时 SQL 含完整绑定值——password/token/request_body 等
+// 敏感列应配置脱敏，而不是整体关掉 SQL 日志（丢排障价值）。
 func WithRedactColumns(cols ...string) LoggerOption {
 	return func(l *Logger) {
 		l.redact = newRedactor(cols)
@@ -51,17 +52,31 @@ func NewLogger(config gormLogger.Config, opts ...LoggerOption) *Logger {
 	return l
 }
 
-// NewDefaultLogger 创建带有合理默认配置（慢查询阈值 200ms、Info 级别）的 Logger。
+// NewDefaultLogger 创建带有安全默认配置（慢查询阈值 200ms、**Warn 级别**）
+// 的 Logger。
 //
-// ⚠️ Info 级 SQL 日志**含完整绑定值**（INSERT/UPDATE 的 VALUES 全量外泄，
-// 日志采集外送把泄漏面放大到 DB 之外）——敏感列经 WithRedactColumns 脱敏：
+// 默认 Warn：只输出慢查询与错误 SQL，不输出全量 SQL——Info 级 SQL 日志
+// **含完整绑定值**（INSERT/UPDATE 的 VALUES 全量外泄，日志采集外送把泄漏面
+// 放大到 DB 之外），因此作为默认是事故面（#106）。
+//
+// 需要全量 SQL 排障时显式打开 Info，并强烈建议同时经 WithRedactColumns
+// 脱敏（LogMode 返回副本，不改动原 Logger）：
 //
 //	gormx.Open(mysql.Open(dsn), gormx.WithLogger(
-//	    gormx.NewDefaultLogger(gormx.WithRedactColumns("password", "token", "request_body"))))
+//	    gormx.NewDefaultLogger(gormx.WithRedactColumns("password", "token", "request_body")).
+//	        LogMode(gormLogger.Info)))
+//
+// 也可以直接用 NewLogger 构造指定级别：
+//
+//	gormx.NewLogger(gormLogger.Config{
+//	    SlowThreshold:             200 * time.Millisecond,
+//	    LogLevel:                  gormLogger.Info,
+//	    IgnoreRecordNotFoundError: true,
+//	}, gormx.WithRedactColumns("password", "token"))
 func NewDefaultLogger(opts ...LoggerOption) *Logger {
 	config := gormLogger.Config{
 		SlowThreshold:             200 * time.Millisecond,
-		LogLevel:                  gormLogger.Info,
+		LogLevel:                  gormLogger.Warn,
 		IgnoreRecordNotFoundError: true,
 		Colorful:                  false,
 	}

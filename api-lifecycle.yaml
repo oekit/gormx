@@ -32,8 +32,8 @@ packages:
   # ── Stable（3 个）：有真实下游 + 接口面已定型 ──
   - pkg: .
     level: Stable
-    since: v0.17.0
-    reason: GORM 客户端封装根包（Open/OpenMySQL/WithConnectionPool 连接池、Paginate 分页、InTransactionContext 事务、Model/IntSoftDelete 模型基座、FilterBuilder/SubqueryIn、RunWithAdvisoryLock、dialect.DateBucket、redact、AuditPlugin、SingletonRepo 等装配与导出面，包名 gormx）。按本清单口径实测消费方 1 个仓 2 个生产 import 文件（oekit/data：gormx/generic.go、gormx/shell.go；伞仓 oekit 的 matrix.go 仅 BOM 元数据字符串，不计 import）。破坏史：v0.8.0 BREAKING 根包 OpenPureGoSQLite 移出（#72）、v0.9.0 BREAKING WithConnectionPool 参数顺序对齐（#76）、v0.11.12 审计批改可观测语义（IntSoftDelete.Scan fail-closed、分页溢出回显一致、ILIKE 方言 MySQL 改写 LOWER）、v0.14.0 OpenMySQL 漏配 Host/Port 改 fail-fast（⚠ 行为面）、v0.16.2 DateBucket MySQL 统一返回 YYYY-MM-DD 文本（parseTime=true 下不再 RFC3339，可观测语义变更）；v0.17.0 仅 additive（TxRepository Delete 事务对称、intsoftdelete UniqueAliveIndexSQL 辅助）。故稳定承诺自 v0.17.0（最后行为变更 v0.16.2 的下一发布版）起算。
+    since: v0.21.0
+    reason: GORM 客户端封装根包（Open/OpenMySQL/WithConnectionPool 连接池、Paginate 分页、InTransactionContext 事务、Model/IntSoftDelete 模型基座、FilterBuilder/SubqueryIn、RunWithAdvisoryLock、dialect.DateBucket、redact、AuditPlugin、SingletonRepo 等装配与导出面，包名 gormx）。按本清单口径实测消费方 1 个仓 2 个生产 import 文件（oekit/data：gormx/generic.go、gormx/shell.go；伞仓 oekit 的 matrix.go 仅 BOM 元数据字符串，不计 import）。破坏史：v0.8.0 BREAKING 根包 OpenPureGoSQLite 移出（#72）、v0.9.0 BREAKING WithConnectionPool 参数顺序对齐（#76）、v0.11.12 审计批改可观测语义（IntSoftDelete.Scan fail-closed、分页溢出回显一致、ILIKE 方言 MySQL 改写 LOWER）、v0.14.0 OpenMySQL 漏配 Host/Port 改 fail-fast（⚠ 行为面）、v0.16.2 DateBucket MySQL 统一返回 YYYY-MM-DD 文本（parseTime=true 下不再 RFC3339，可观测语义变更）、v0.21.0 BREAKING 安全默认：NewDefaultLogger()/Open 默认 Logger 级别由 Info 改为 Warn（默认不再输出含完整绑定值的全量 SQL，慢查询/错误仍记录；Info 经 LogMode(logger.Info) 或 NewLogger 显式 opt-in 并建议 WithRedactColumns），同时 OpenMySQLCluster 对 Replicas[i] 的池字段由静默忽略改为构造期 fail-fast。故稳定承诺自 v0.21.0（最后 breaking 的下一发布版）起算。
   - pkg: crud
     level: Stable
     since: v0.20.0
@@ -76,6 +76,10 @@ packages:
     level: Experimental
     since: v0.11.14
     reason: 「引号/括号感知的顶层分隔符切分」单源（redact 与 migrate 共用一份带逃逸的正典版，#175；逃逸口径以 redact 版为准）。internal/ 包：外部不可 import、消费方恒为 0，按口径书定级 Experimental。v0.11.14 首次随版发布，since 记 v0.11.14。
+  - pkg: internal/openconfig
+    level: Experimental
+    since: v0.21.0
+    reason: OpenOption 解析与连接装配内部单源（openConfig 配置快照 + Parse/Open，根包与 postgresdrv 共用，保证每个入口只解析 opts 一次、逐节点探活与最终装配复用同一快照，#deep-1222）。internal/ 包：外部不可 import、消费方恒为 0，按口径书「internal/ 内部件默认 Experimental」定级。v0.21.0 首次随版发布，since 记 v0.21.0。
 
 # 本波无 Deprecated 包，也无已标 // Deprecated: 的导出符号——symbols 段留空。
 # symbol 级退役登记口径（与 packages 段分工）：源码有 // Deprecated: 标记就必须

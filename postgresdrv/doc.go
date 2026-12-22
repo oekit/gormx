@@ -21,7 +21,9 @@
 //     gormx.WithGormOptions(&gorm.Config{DisableAutomaticPing: true})）；
 //   - 连接池默认与 gormx.OpenMySQL 一致：MaxOpenConns=100、MaxIdleConns=10、
 //     ConnMaxLifetime=30m；显式传 gormx.WithConnectionPool 可覆盖；
-//   - 日志与其余 gormx.OpenOption 原样透传（如 gormx.WithLogger）。
+//   - 日志与其余 gormx.OpenOption 原样透传（如 gormx.WithLogger）；默认
+//     Logger 与 gormx 安全默认一致（Warn 级：仅慢查询/错误 SQL；需要全量
+//     SQL 排障时显式 LogMode(gormLogger.Info) 并建议 WithRedactColumns）。
 //
 // 用法：
 //

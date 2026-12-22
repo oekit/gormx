@@ -45,6 +45,21 @@ svc := crud.NewBaseService[Project, int64, CreateReq, UpdateReq](repo)
 
 > 第二个类型参数 `ID` 是实体主键类型（`comparable`）：int64 自增、string 文本主键（TEXT PRIMARY KEY）、UUID 等均可，v0.6.0 起不再写死 int64。
 
+### SQL 日志安全默认
+
+`NewDefaultLogger()` / `Open(...)` 注入的默认 Logger 为 **Warn 级别**：只输出慢查询
+（默认阈值 200ms）与错误 SQL，不输出全量 SQL——Info 级 SQL 日志含完整绑定值，
+password/token 等敏感列会随日志外泄，默认关闭是安全默认。需要全量 SQL 排障时
+显式打开 Info，并强烈建议同时配置列级脱敏：
+
+```go
+import gormLogger "gorm.io/gorm/logger"
+
+db, err := gormx.Open(mysql.Open(dsn), gormx.WithLogger(
+    gormx.NewDefaultLogger(gormx.WithRedactColumns("password", "token", "request_body")).
+        LogMode(gormLogger.Info)))
+```
+
 ### 数据库入口（MySQL / PostgreSQL）
 
 配置是拆开的字段时用 `OpenMySQL`；历史配置只有完整 DSN 时用 `OpenMySQLDSN`；
@@ -105,8 +120,10 @@ db, err = postgresdrv.OpenCluster(masterDSN, []string{replicaDSN})
   读按默认 RandomPolicy 分拆到从库；`Sources` 留空复用主库连接池（不二次建池）。
   手工切换路由用 `db.Clauses(dbresolver.Write/Read)`。
 - ⚠️ 副本连接池不继承父库设置（dbresolver v1.6.2 实证）：从库池用
-  gorm/database/sql 缺省（MaxOpen 无上限 / MaxIdle=2 / Lifetime 永不过期），
-  `Replicas[i]` 的池字段当前不生效。
+  gorm/database/sql 缺省（MaxOpen 无上限 / MaxIdle=2 / Lifetime 永不过期）。
+  `Replicas[i]` 的池字段（`max_open_conns` / `max_idle_conns` /
+  `conn_max_life_min`）**不支持**且构造期 fail-fast：任一从库设置这些字段
+  会返回 error 并点名 `replica[i]` 与字段，不再静默忽略。
 
 ### 查询装饰器（多租户 / 行级隔离）
 

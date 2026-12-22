@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	pkgerrors "github.com/oekit/pkg/errors"
@@ -21,11 +22,16 @@ import (
 // 副本连接池不继承父库设置（dbresolver v1.6.2 实证）：dbresolver 对每个副本
 // 以 *gorm.Config 浅拷贝独立 gorm.Open 新池，而 SetMaxOpenConns/SetMaxIdleConns/
 // SetConnMaxLifetime 是 gorm.Open 之后打在父库 *sql.DB 上的 database/sql 层参数，
-// 不会随拷贝传播；dbresolver 也未暴露副本池配置面。因此 Replicas[i] 的
-// MaxOpenConns / MaxIdleConns / ConnMaxLifeMin 当前不生效，副本池使用
+// 不会随拷贝传播；dbresolver 也未暴露副本池配置面。副本池实际使用
 // gorm/database/sql 缺省（MaxOpenConns=0 无上限 / MaxIdleConns=2 /
-// ConnMaxLifetime=0 永不过期）。主库池默认与 OpenMySQL 一致（100 / 10 / 30m，
-// 或 Master 的显式池值），调用方 opts 后写者生效。
+// ConnMaxLifetime=0 永不过期）。
+//
+// ⚠️ Replicas[i] 的 MaxOpenConns / MaxIdleConns / ConnMaxLifeMin **不支持**：
+// 此前这些字段被静默忽略（调用方以为生效、实际副本池仍是缺省），现在构造期
+// fail-fast——任一 Replica 设置池字段即返回 error，点名 replica[i] 与不支持
+// 的字段（不拨号）。请移除这些字段，或在下层驱动层配置副本池。主库池默认与
+// OpenMySQL 一致（100 / 10 / 30m，或 Master 的显式池值），调用方 opts 后写者
+// 生效。
 //
 // 事务语义（dbresolver）：Transaction/Begin 在父库（= 主库）上开事务，事务内
 // 所有语句不再切换路由，恒走主库。需要手工切换路由时用
@@ -71,6 +77,9 @@ func OpenMySQLCluster(cfg MySQLClusterConfig, opts ...OpenOption) (*gorm.DB, err
 		if rerr != nil {
 			return nil, pkgerrors.Wrapf(rerr, "gormx: mysql cluster replica[%d]", i)
 		}
+		if perr := validateReplicaPoolSettings(i, rc); perr != nil {
+			return nil, perr
+		}
 		replicaDSNs = append(replicaDSNs, dsn)
 	}
 
@@ -89,7 +98,7 @@ func OpenMySQLCluster(cfg MySQLClusterConfig, opts ...OpenOption) (*gorm.DB, err
 	}
 	opts = append([]OpenOption{WithConnectionPool(m.MaxOpenConns, m.MaxIdleConns, connMaxLife)}, opts...)
 
-	return openMySQLCluster(masterDSN, replicaDSNs, opts...)
+	return openMySQLCluster(masterDSN, replicaDSNs, parseOpenOptions(opts...))
 }
 
 // OpenMySQLClusterDSN 从完整 MySQL DSN 创建主从 GORM DB 实例（OpenMySQLCluster
@@ -115,7 +124,7 @@ func OpenMySQLClusterDSN(masterDSN string, replicaDSNs []string, opts ...OpenOpt
 		normalized = append(normalized, rc.FormatDSN())
 	}
 	opts = append([]OpenOption{WithConnectionPool(defaultMySQLMaxOpenConns, defaultMySQLMaxIdleConns, defaultMySQLConnMaxLifetime)}, opts...)
-	return openMySQLCluster(mc.FormatDSN(), normalized, opts...)
+	return openMySQLCluster(mc.FormatDSN(), normalized, parseOpenOptions(opts...))
 }
 
 // validateAndBuildMySQLDSN 复用 OpenMySQL 的构造期校验（host 空 / port 区间）
@@ -130,10 +139,31 @@ func validateAndBuildMySQLDSN(cfg MySQLConfig) (string, error) {
 	return buildMySQLDSN(cfg)
 }
 
-// openMySQLCluster 统一的集群构造路径：逐节点探活（除非 WithSkipProbe）→
-// 全绿后装配 dbresolver。
-func openMySQLCluster(masterDSN string, replicaDSNs []string, opts ...OpenOption) (*gorm.DB, error) {
-	if !HasSkipProbe(opts...) {
+// validateReplicaPoolSettings 拒绝 Replicas[i] 上被 dbresolver 静默忽略的
+// 池字段（#deep-1222）：正数/非零池设置曾被构造期接受但永不生效，调用方
+// 以为副本池已限流、实际仍是无上限缺省。错误点名 replica[i] 与字段。
+func validateReplicaPoolSettings(i int, rc MySQLConfig) error {
+	var fields []string
+	if rc.MaxOpenConns > 0 {
+		fields = append(fields, "max_open_conns (MaxOpenConns)")
+	}
+	if rc.MaxIdleConns > 0 {
+		fields = append(fields, "max_idle_conns (MaxIdleConns)")
+	}
+	if rc.ConnMaxLifeMin != 0 {
+		fields = append(fields, "conn_max_life_min (ConnMaxLifeMin)")
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	return pkgerrors.Newf("gormx: mysql cluster replica[%d] sets unsupported pool field(s): %s (dbresolver does not propagate per-replica pool settings; replica pool uses database/sql defaults—remove these fields or configure replica pooling at the driver layer)", i, strings.Join(fields, ", "))
+}
+
+// openMySQLCluster 统一的集群构造路径：选项已由入口解析一次，cfg 在多节点
+// 探活与最终装配间复用（不重复应用 OpenOption 副作用）；逐节点探活（除非
+// cfg.SkipProbe）→ 全绿后装配 dbresolver。
+func openMySQLCluster(masterDSN string, replicaDSNs []string, cfg *openConfig) (*gorm.DB, error) {
+	if !cfg.SkipProbe {
 		nodes := make([]probeTarget, 0, 1+len(replicaDSNs))
 		nodes = append(nodes, probeTarget{name: "master", dialector: gormmysql.Open(masterDSN)})
 		for i, dsn := range replicaDSNs {
@@ -142,7 +172,7 @@ func openMySQLCluster(masterDSN string, replicaDSNs []string, opts ...OpenOption
 				dialector: gormmysql.Open(dsn),
 			})
 		}
-		if err := probeClusterNodes("mysql", nodes, opts...); err != nil {
+		if err := probeClusterNodes("mysql", nodes, cfg); err != nil {
 			return nil, err
 		}
 	}
@@ -150,7 +180,7 @@ func openMySQLCluster(masterDSN string, replicaDSNs []string, opts ...OpenOption
 	for i, dsn := range replicaDSNs {
 		replicas[i] = gormmysql.Open(dsn)
 	}
-	return assembleCluster(gormmysql.Open(masterDSN), replicas, opts...)
+	return assembleCluster(gormmysql.Open(masterDSN), replicas, cfg)
 }
 
 type probeTarget struct {
@@ -160,18 +190,18 @@ type probeTarget struct {
 
 // probeClusterNodes 逐节点独立 gorm.Open + Ping（10s 超时），探测全部执行
 // 并聚合所有失败节点的错误；成功节点的探测连接随即关闭（装配阶段会重新打开）。
-func probeClusterNodes(vendor string, nodes []probeTarget, opts ...OpenOption) error {
+func probeClusterNodes(vendor string, nodes []probeTarget, cfg *openConfig) error {
 	var errs []error
 	for _, n := range nodes {
-		if err := probeClusterNode(vendor, n, opts...); err != nil {
+		if err := probeClusterNode(vendor, n, cfg); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func probeClusterNode(vendor string, n probeTarget, opts ...OpenOption) error {
-	db, err := Open(n.dialector, opts...)
+func probeClusterNode(vendor string, n probeTarget, cfg *openConfig) error {
+	db, err := openWithConfig(n.dialector, cfg)
 	if err != nil {
 		return pkgerrors.Wrapf(err, "%s cluster %s probe failed", vendor, n.name)
 	}
@@ -199,8 +229,8 @@ func probeClusterNode(vendor string, n probeTarget, opts ...OpenOption) error {
 
 // assembleCluster 全绿后装配：开主库（复用其连接池为 Sources）+ 挂 dbresolver
 // （Sources 留空复用父 ConnPool，Replicas 为从库 dialector 组）。
-func assembleCluster(master gorm.Dialector, replicas []gorm.Dialector, opts ...OpenOption) (*gorm.DB, error) {
-	db, err := Open(master, opts...)
+func assembleCluster(master gorm.Dialector, replicas []gorm.Dialector, cfg *openConfig) (*gorm.DB, error) {
+	db, err := openWithConfig(master, cfg)
 	if err != nil {
 		return nil, pkgerrors.Wrapf(err, "gormx: open cluster master failed")
 	}

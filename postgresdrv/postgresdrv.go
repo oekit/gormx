@@ -6,9 +6,11 @@ import (
 	"time"
 
 	"github.com/oekit/gormx"
+	"github.com/oekit/gormx/internal/openconfig"
 	pkgerrors "github.com/oekit/pkg/errors"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	gormLogger "gorm.io/gorm/logger"
 )
 
 // probeTimeout 构造期连通性验证的超时（#374）：探测类 ≤10s（AGENTS.md
@@ -49,17 +51,35 @@ func Open(dsn string, opts ...gormx.OpenOption) (*gorm.DB, error) {
 		gormx.WithConnectionPool(defaultMaxOpenConns, defaultMaxIdleConns, defaultConnMaxLifetime),
 	}, opts...)
 
-	db, err := gormx.Open(postgres.Open(dsn), opts...)
+	cfg := parseOpenOptions(opts...)
+	db, err := openWithConfig(postgres.Open(dsn), cfg)
 	if err != nil {
 		return nil, err
 	}
-	if gormx.HasSkipProbe(opts...) {
+	if cfg.SkipProbe {
 		return db, nil
 	}
 	if err := probeConn(db); err != nil {
 		return nil, err
 	}
 	return db, nil
+}
+
+// parseOpenOptions 把 gormx.OpenOption 序列一次性解析为内部配置快照
+// （openConfig 是 openconfig.Config 的别名，底层函数类型一致，仅做转换）。
+// 入口只解析一次，逐节点探活与最终装配复用同一快照，避免 OpenOption
+// 副作用重复执行（#deep-1222）。
+func parseOpenOptions(opts ...gormx.OpenOption) *openconfig.Config {
+	converted := make([]openconfig.Option, len(opts))
+	for i, opt := range opts {
+		converted[i] = openconfig.Option(opt)
+	}
+	return openconfig.Parse(converted...)
+}
+
+// openWithConfig 用已解析配置打开连接（不重新应用 opts）。
+func openWithConfig(dialector gorm.Dialector, cfg *openconfig.Config) (*gorm.DB, error) {
+	return openconfig.Open(dialector, cfg, func() gormLogger.Interface { return gormx.NewDefaultLogger() })
 }
 
 // probeConn 构造期连通性验证（对齐 gormx.probeConn / redisx#149）：Ping 失败

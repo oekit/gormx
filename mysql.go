@@ -99,7 +99,7 @@ func OpenMySQL(cfg MySQLConfig, opts ...OpenOption) (*gorm.DB, error) {
 	// 配置（选项次序 = 后写者生效）。#76：maxOpen 在前。
 	opts = append([]OpenOption{WithConnectionPool(cfg.MaxOpenConns, cfg.MaxIdleConns, connMaxLife)}, opts...)
 
-	return openMySQL(dsn, opts...)
+	return openMySQLWithConfig(dsn, parseOpenOptions(opts...))
 }
 
 // OpenMySQLDSN 从完整 MySQL DSN 创建 GORM DB 实例（#375），适用于迁移工具等
@@ -134,17 +134,18 @@ func OpenMySQLDSN(dsn string, opts ...OpenOption) (*gorm.DB, error) {
 	// 配置（选项次序 = 后写者生效）。#76：maxOpen 在前。
 	opts = append([]OpenOption{WithConnectionPool(defaultMySQLMaxOpenConns, defaultMySQLMaxIdleConns, defaultMySQLConnMaxLifetime)}, opts...)
 
-	return openMySQL(cfg.FormatDSN(), opts...)
+	return openMySQLWithConfig(cfg.FormatDSN(), parseOpenOptions(opts...))
 }
 
-// openMySQL 统一 MySQL 入口的 Open + 构造期探活（#262/#375）：Open 完成后，
-// 除非 WithSkipProbe，否则 probeConn 探活并在失败时回收连接池。
-func openMySQL(dsn string, opts ...OpenOption) (*gorm.DB, error) {
-	db, err := Open(gormmysql.Open(dsn), opts...)
+// openMySQLWithConfig 统一 MySQL 入口的 Open + 构造期探活（#262/#375）：
+// 选项由入口解析一次后复用同一快照；Open 完成后除非 cfg.SkipProbe，
+// 否则 probeConn 探活并在失败时回收连接池。
+func openMySQLWithConfig(dsn string, cfg *openConfig) (*gorm.DB, error) {
+	db, err := openWithConfig(gormmysql.Open(dsn), cfg)
 	if err != nil {
 		return nil, err
 	}
-	if HasSkipProbe(opts...) {
+	if cfg.SkipProbe {
 		return db, nil
 	}
 	if err := probeConn(db); err != nil {

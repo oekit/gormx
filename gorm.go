@@ -3,8 +3,8 @@ package gormx
 import (
 	"time"
 
+	"github.com/oekit/gormx/internal/openconfig"
 	"github.com/oekit/logx"
-	bizerrors "github.com/oekit/pkg/errors"
 	"gorm.io/gorm"
 	gormLogger "gorm.io/gorm/logger"
 )
@@ -14,32 +14,16 @@ var gormLog = logx.Delegating("gormx")
 // OpenOption 配置 Open 的行为（函数选项模式）。
 type OpenOption func(*openConfig)
 
-type openConfig struct {
-	gormOptions     []gorm.Option
-	maxIdleConns    int
-	maxOpenConns    int
-	connLifetime    time.Duration
-	connIdleTime    time.Duration
-	configurePool   bool
-	maxOpenConnsSet bool // WithConnectionPool 显式设置过 MaxOpenConns（#97）
-	// #229：逐项 set 标记——此前只传 WithConnMaxIdleTime 也把 configurePool
-	// 置真，池配置块用「未设置过的 0」调 SetMaxIdleConns(0)（database/sql
-	// 语义 = 不保留任何空闲连接），想清的 stale 连接根本不存在。
-	maxIdleConnsSet bool
-	connLifetimeSet bool
-	connIdleTimeSet bool
-	logger          gormLogger.Interface
-	// skipProbe 跳过构造期连通性验证（WithSkipProbe，#262，当前
-	// OpenMySQL / OpenMySQLDSN / postgresdrv 消费）。
-	skipProbe bool
-}
+// openConfig 是选项解析结果的别名（实现单源在 internal/openconfig，供
+// postgresdrv 等模块内入口子包复用同一快照，避免选项重复应用）。
+type openConfig = openconfig.Config
 
 // WithLogger 替换 Open 注入的默认 Logger（如带列级脱敏的自定义实例，
 // #106：gormx.NewDefaultLogger(gormx.WithRedactColumns("password", ...))）。
 // 传入的 Logger **原样使用**（不再强制 Info 级——级别与脱敏配置尊重调用方）。
 func WithLogger(l gormLogger.Interface) OpenOption {
 	return func(c *openConfig) {
-		c.logger = l
+		c.Logger = l
 	}
 }
 
@@ -51,21 +35,42 @@ func WithLogger(l gormLogger.Interface) OpenOption {
 // WithGormOptions(&gorm.Config{DisableAutomaticPing: true})）。
 func WithSkipProbe() OpenOption {
 	return func(c *openConfig) {
-		c.skipProbe = true
+		c.SkipProbe = true
 	}
 }
 
 // HasSkipProbe 报告 opts 中是否包含 WithSkipProbe。
 //
-// OpenOption 的载体 openConfig 是根包私有类型，驱动入口子包（如
-// postgresdrv）无法自行预扫 opts；本函数应用一遍 opts 只取 skipProbe
-// 开关，不改变选项的幂等字段赋值语义（与 OpenMySQL 的预扫口径一致）。
+// ⚠️ 本函数会把 opts 应用一遍以读取开关（OpenOption 是函数值，无法只做
+// 静态判别）。gormx 内部入口与 postgresdrv 已改为「解析一次、复用配置
+// 快照」，不再调用本函数；外部调用方若自行先 HasSkipProbe 再 Open，带
+// 副作用的选项仍会被应用两次——需要避免时请改用单次打开的入口，或只
+// 传内置幂等选项。
 func HasSkipProbe(opts ...OpenOption) bool {
-	oc := &openConfig{}
-	for _, opt := range opts {
-		opt(oc)
+	return parseOpenOptions(opts...).SkipProbe
+}
+
+// parseOpenOptions 应用 opts 一次并返回配置快照。所有 gormx 入口共用此
+// 函数：解析一次后把同一份 *openConfig 传给逐节点探活与最终装配，避免
+// OpenOption 副作用重复执行。
+func parseOpenOptions(opts ...OpenOption) *openConfig {
+	return openconfig.Parse(toOpenconfigOptions(opts)...)
+}
+
+// toOpenconfigOptions 把根包 OpenOption（func(*openConfig)）转为
+// internal/openconfig.Option（func(*openconfig.Config)）；openConfig 是
+// openconfig.Config 的别名，底层类型一致，转换零成本。
+func toOpenconfigOptions(opts []OpenOption) []openconfig.Option {
+	out := make([]openconfig.Option, len(opts))
+	for i, opt := range opts {
+		out[i] = openconfig.Option(opt)
 	}
-	return oc.skipProbe
+	return out
+}
+
+// openWithConfig 用已解析配置打开连接；不做选项解析，可被多条连接复用。
+func openWithConfig(dialector gorm.Dialector, cfg *openConfig) (*gorm.DB, error) {
+	return openconfig.Open(dialector, cfg, func() gormLogger.Interface { return NewDefaultLogger() })
 }
 
 // WithGormOptions 追加底层 gorm.Option（如
@@ -78,7 +83,7 @@ func HasSkipProbe(opts ...OpenOption) bool {
 // gorm.Option 自带的 Logger，两者都缺省才使用 gormx 默认 Logger。
 func WithGormOptions(opts ...gorm.Option) OpenOption {
 	return func(c *openConfig) {
-		c.gormOptions = append(c.gormOptions, opts...)
+		c.GormOptions = append(c.GormOptions, opts...)
 	}
 }
 
@@ -90,13 +95,13 @@ func WithGormOptions(opts ...gorm.Option) OpenOption {
 // （idle > open 的组合 database/sql 不报错，行为是 idle 永远达不成）。
 func WithConnectionPool(maxOpenConns, maxIdleConns int, connMaxLifetime time.Duration) OpenOption {
 	return func(c *openConfig) {
-		c.maxOpenConns = maxOpenConns
-		c.maxIdleConns = maxIdleConns
-		c.connLifetime = connMaxLifetime
-		c.configurePool = true
-		c.maxOpenConnsSet = true
-		c.maxIdleConnsSet = true
-		c.connLifetimeSet = true
+		c.MaxOpenConns = maxOpenConns
+		c.MaxIdleConns = maxIdleConns
+		c.ConnLifetime = connMaxLifetime
+		c.ConfigurePool = true
+		c.MaxOpenConnsSet = true
+		c.MaxIdleConnsSet = true
+		c.ConnLifetimeSet = true
 	}
 }
 
@@ -104,25 +109,28 @@ func WithConnectionPool(maxOpenConns, maxIdleConns int, connMaxLifetime time.Dur
 // 空闲超过此时间的连接会被关闭，防止 stale 连接积累。
 func WithConnMaxIdleTime(d time.Duration) OpenOption {
 	return func(c *openConfig) {
-		c.connIdleTime = d
-		c.connIdleTimeSet = true
-		c.configurePool = true
+		c.ConnIdleTime = d
+		c.ConnIdleTimeSet = true
+		c.ConfigurePool = true
 	}
 }
 
 // Open 使用指定的 dialector 打开数据库连接，自动注入默认日志。
 //
 // 默认行为：
-//   - 注入默认 Logger（Info 级别）
+//   - 注入默认 Logger（**Warn 级别**：仅慢查询/错误 SQL 记日志；默认不输出
+//     全量 SQL，避免绑定值随日志外泄）
 //   - 零 tracing 注入：需要 SQL Span 经 github.com/oekit/tracing/gormotel
 //     显式挂载
 //
 // ⚠️ **Info 级 SQL 日志含完整绑定值**（#106）：INSERT/UPDATE 的 VALUES
 // 全量进日志（password/token/request_body 等敏感列随写路径外泄，日志采集
-// 外送进一步放大泄漏面）。敏感列经 WithLogger + WithRedactColumns 脱敏：
+// 外送进一步放大泄漏面）。排障确需全量 SQL 时显式打开 Info，并强烈建议
+// 同时用 WithRedactColumns 脱敏：
 //
 //	db, err := gormx.Open(mysql.Open(dsn), gormx.WithLogger(
-//	    gormx.NewDefaultLogger(gormx.WithRedactColumns("password", "token"))))
+//	    gormx.NewDefaultLogger(gormx.WithRedactColumns("password", "token")).
+//	        LogMode(gormLogger.Info)))
 //
 // ⚠️ 连接池配置是 **opt-in**（#75）：不传 WithConnectionPool ⇒ MaxOpenConns=0
 // （database/sql 缺省，**无上限**）——多副本部署下必然打满 PG max_connections
@@ -140,81 +148,5 @@ func WithConnMaxIdleTime(d time.Duration) OpenOption {
 //	db, err := gormx.Open(mysql.Open(dsn))
 //	if err := db.Use(gormotel.NewPlugin()); err != nil { ... }
 func Open(dialector gorm.Dialector, opts ...OpenOption) (*gorm.DB, error) {
-	cfg := &openConfig{}
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
-	// #268：先应用底层 gorm.Option，再仅对仍为零值的字段补 gormx 默认。
-	// gorm.Config 的 Apply 是整结构体覆盖（*config = *c）——此前先设 gormx
-	// 默认 Logger 再 Apply，WithGormOptions(&gorm.Config{...}) 会把脱敏 Logger
-	// 整块清成 nil（gorm.Open 兜底为 logger.Default，password/token 随 SQL
-	// 日志外泄）。WithGormOptions 的语义是「追加底层选项」，不得反向清掉
-	// gormx 的默认值。
-	gormCfg := gorm.Config{}
-	for _, gormOpt := range cfg.gormOptions {
-		if err := gormOpt.Apply(&gormCfg); err != nil {
-			return nil, bizerrors.Wrapf(err, "apply gorm option")
-		}
-	}
-	switch {
-	case cfg.logger != nil:
-		// WithLogger 显式传入的 Logger 原样使用（级别/脱敏配置尊重调用方，
-		// 不强制 Info），并优先于 gorm.Option 携带的 Logger——它是 gormx 层
-		// 最具体的日志诉求（#106）。
-		gormCfg.Logger = cfg.logger
-	case gormCfg.Logger == nil:
-		// 两个来源都没提供 Logger 时才补 gormx 默认（Info 级）。
-		gormCfg.Logger = NewDefaultLogger().LogMode(gormLogger.Info)
-	}
-
-	db, err := gorm.Open(dialector, &gormCfg)
-	if err != nil {
-		gormLog.Error("failed opening connection to db", logx.ErrKey, err)
-		return nil, err
-	}
-
-	if cfg.configurePool {
-		sqlDB, err := db.DB()
-		if err != nil {
-			return nil, err
-		}
-		// #229：逐项按 set 标记——只传单项 option（如 WithConnMaxIdleTime）
-		// 时，未设置的项不再用「零值」下发。database/sql 缺省 MaxIdleConns=2
-		// 被 SetMaxIdleConns(0) 覆盖成「不保留任何空闲连接」是本缺口的事故面。
-		if cfg.maxOpenConnsSet {
-			sqlDB.SetMaxOpenConns(cfg.maxOpenConns)
-		}
-		if cfg.maxIdleConnsSet {
-			sqlDB.SetMaxIdleConns(cfg.maxIdleConns)
-		}
-		if cfg.connLifetimeSet {
-			sqlDB.SetConnMaxLifetime(cfg.connLifetime)
-		}
-		if cfg.connIdleTimeSet && cfg.connIdleTime > 0 {
-			sqlDB.SetConnMaxIdleTime(cfg.connIdleTime)
-		}
-	}
-
-	// 连接池静默退化守卫（#75/#97）：池配置是 opt-in，不传 WithConnectionPool
-	// （或只传 WithConnMaxIdleTime）⇒ MaxOpenConns=0 无上限——「配置能力藏在
-	// 库深处 =没人知道它是什么、也就没人能发现它没生效」，出事形态是生产事故
-	// （多副本打满 PG max_connections）而非编译错误。WARN 不拦行为（单实例
-	// 开发/批处理场景可能确有意为之），把「没生效」变成可见事实。
-	//
-	// 两形态分案（#97）：maxOpenConns==0 可能是「没传 option」，也可能是
-	// 「显式传了 0」（如部署环境没设 DB_MAX_OPEN_CONNS 等 env 时配置值为 0
-	// 传到调用点）——两个形态的排查动作完全相反：前者去调用代码补显式配置，
-	// 后者调用代码已经写好，要查的是**上游配置项来源**（env/文件是否漏配）。
-	// 共用一条文案会把排查者指引到已完好的调用点，方向被带偏。
-	switch {
-	case cfg.maxOpenConns > 0:
-		// 已配置上限，无事
-	case cfg.maxOpenConnsSet:
-		gormLog.Warn("连接池显式配置为 MaxOpenConns=0（database/sql 语义 = 无上限），多副本部署下会打满 PG max_connections（too many clients）——调用点已显式配置，请检查配置项来源（env/文件是否漏配），而非改调用代码")
-	default:
-		gormLog.Warn("连接池未设置 MaxOpenConns 上限：database/sql 缺省无上限，多副本部署下会打满 PG max_connections（too many clients）——生产部署建议显式 gormx.WithConnectionPool(maxOpen, idle, lifetime)")
-	}
-
-	return db, nil
+	return openWithConfig(dialector, parseOpenOptions(opts...))
 }

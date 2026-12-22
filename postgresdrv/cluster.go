@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/oekit/gormx"
+	"github.com/oekit/gormx/internal/openconfig"
 	pkgerrors "github.com/oekit/pkg/errors"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -30,9 +31,11 @@ import (
 //     db.Clauses(dbresolver.Write) / db.Clauses(dbresolver.Read)。
 //
 // 副本连接池不继承父库池设置（dbresolver v1.6.2 实证，详见
-// gormx.MySQLClusterConfig 文档）：副本池为 database/sql 缺省。
+// gormx.MySQLClusterConfig 文档）：副本池为 database/sql 缺省。本入口只接受
+// DSN，不暴露副本池字段（不存在 MySQL 配置侧那种「字段被静默忽略」面）。
 // gorm.Open 自动 Ping 且失败返回 error（dbresolver 对每个副本同样 gorm.Open），
-// WithSkipProbe 只跳过本入口追加的探测。
+// WithSkipProbe 只跳过本入口追加的探测。选项只解析一次，逐节点探活与最终
+// 装配复用同一配置快照（#deep-1222）。
 func OpenCluster(masterDSN string, replicaDSNs []string, opts ...gormx.OpenOption) (*gorm.DB, error) {
 	if err := validateDSN(masterDSN); err != nil {
 		return nil, pkgerrors.Wrapf(err, "postgresdrv: cluster master")
@@ -50,7 +53,8 @@ func OpenCluster(masterDSN string, replicaDSNs []string, opts ...gormx.OpenOptio
 		gormx.WithConnectionPool(defaultMaxOpenConns, defaultMaxIdleConns, defaultConnMaxLifetime),
 	}, opts...)
 
-	if !gormx.HasSkipProbe(opts...) {
+	cfg := parseOpenOptions(opts...)
+	if !cfg.SkipProbe {
 		targets := make([]probeTarget, 0, 1+len(replicaDSNs))
 		targets = append(targets, probeTarget{name: "master", dsn: masterDSN})
 		for i, dsn := range replicaDSNs {
@@ -58,7 +62,7 @@ func OpenCluster(masterDSN string, replicaDSNs []string, opts ...gormx.OpenOptio
 		}
 		var errs []error
 		for _, t := range targets {
-			if err := probeNode(t.name, t.dsn, opts...); err != nil {
+			if err := probeNode(t.name, t.dsn, cfg); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -67,7 +71,7 @@ func OpenCluster(masterDSN string, replicaDSNs []string, opts ...gormx.OpenOptio
 		}
 	}
 
-	db, err := gormx.Open(postgres.Open(masterDSN), opts...)
+	db, err := openWithConfig(postgres.Open(masterDSN), cfg)
 	if err != nil {
 		return nil, pkgerrors.Wrapf(err, "postgresdrv: open cluster master failed")
 	}
@@ -93,8 +97,8 @@ type probeTarget struct {
 }
 
 // probeNode 单节点独立 gorm.Open + Ping（10s 超时）；成功节点的探测连接随即关闭。
-func probeNode(name, dsn string, opts ...gormx.OpenOption) error {
-	db, err := gormx.Open(postgres.Open(dsn), opts...)
+func probeNode(name, dsn string, cfg *openconfig.Config) error {
+	db, err := openWithConfig(postgres.Open(dsn), cfg)
 	if err != nil {
 		return pkgerrors.Wrapf(err, "postgresdrv: cluster %s probe failed", name)
 	}
