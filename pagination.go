@@ -28,7 +28,9 @@ type PageResponse[T any] = pagination.PageResponse[T]
 // ——同一查询两次执行的页内容都可能漂移，跨页边界行重复或丢失。检测到调用方
 // 未提供 ORDER BY 时，Paginate 按模型主键自动注入确定性 tiebreaker
 // （ORDER BY <主键> DESC）；显式 Table()/Select 到非表结构体的形态没有主键
-// 可依，不注入——这类查询必须由调用方自带稳定排序。
+// 可依，不注入——这类查询必须由调用方自带稳定排序。语句带 GROUP BY 时
+// 同样不注入（#414：分组结果的主键不在分组列中，PG/MySQL
+// ONLY_FULL_GROUP_BY 下直接非法），分组排序由调用方显式给出。
 func Paginate[T any](db *gorm.DB, req *pagination.PageRequest, queryFn func(db *gorm.DB) *gorm.DB) (*PageResponse[T], error) {
 	// nil 请求按默认页兜底（handler 忘绑定分页参数时传 nil 是常见笔误，
 	// 直接触发 Normalize 的 nil dereference panic）
@@ -152,13 +154,32 @@ func hasOrderBy(db *gorm.DB) bool {
 	return c.Expression != nil
 }
 
+// hasGroupByClause 报告语句是否已带 GROUP BY 子句（#414）：分组语句的主键
+// 不在分组列中，注入 ORDER BY <主键> 在 PG / MySQL（默认
+// ONLY_FULL_GROUP_BY）下报「column must appear in the GROUP BY clause」
+// （sqlite 宽容测不到），故与无模型/无主键同口径跳过 tiebreaker。
+func hasGroupByClause(db *gorm.DB) bool {
+	st := db.Statement
+	if st == nil {
+		return false
+	}
+	c, ok := st.Clauses[gclause.GroupBy{}.Name()]
+	if !ok {
+		return false
+	}
+	if gb, isGroup := c.Expression.(gclause.GroupBy); isGroup {
+		return len(gb.Columns) > 0 || len(gb.Having) > 0
+	}
+	return c.Expression != nil
+}
+
 // applyPrimaryKeyTiebreak 从模型 schema 解析主键列，注入 ORDER BY <主键> DESC
 // 的确定性 tiebreaker（#95：同值行天然存在，非唯一排序键的分页边界不稳定，
-// 主键是最后一道全序防线）。schema 不可解析（nil Model）或无主键（显式
-// Table 的 join/扫描形态）时不注入，原语句返回。
+// 主键是最后一道全序防线）。schema 不可解析（nil Model）、无主键（显式
+// Table 的 join/扫描形态）或语句带 GROUP BY（#414）时不注入，原语句返回。
 func applyPrimaryKeyTiebreak(db *gorm.DB) *gorm.DB {
 	st := db.Statement
-	if st == nil || st.Model == nil {
+	if st == nil || st.Model == nil || hasGroupByClause(db) {
 		return db
 	}
 	// 解析单源 gormx.PrimaryKeyColumn（gormx#247）。error 在此**有意忽略**：

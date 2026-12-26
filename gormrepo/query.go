@@ -1,7 +1,7 @@
 package gormrepo
 
 import (
-	"strings"
+	"regexp"
 
 	"github.com/oekit/gormx"
 	"github.com/oekit/gormx/crud"
@@ -21,8 +21,10 @@ var (
 // 排序稳定性（#269）：Page != nil 且未显式 Order 时，若 db 已绑定模型
 // （db.Model(...)，如 Repository.List 内部所做），按模型主键注入
 // ORDER BY <主键> DESC 的确定性 tiebreaker——与 gormx.Paginate 的 #95
-// 同一口径。db 未绑定模型、或主键不可解析（显式 Table 的 join/扫描形态）
-// 时**保持原语句不注入**：这类查询必须由调用方自带稳定排序。
+// 同一口径。db 未绑定模型、主键不可解析（显式 Table 的 join/扫描形态）、
+// 或语句带 GROUP BY（#414：分组结果的主键不在分组列中，PG/MySQL
+// ONLY_FULL_GROUP_BY 下直接非法）时**保持原语句不注入**：这类查询必须由
+// 调用方自带稳定排序。
 func ApplyQuery(db *gorm.DB, q *crud.Query) *gorm.DB {
 	return applySpec(db, q.Spec(), applyOptions{withPaging: true})
 }
@@ -48,16 +50,19 @@ func countStatement(db *gorm.DB, q *crud.Query, keepGroup bool) *gorm.DB {
 	return applySpec(db, q.Spec(), applyOptions{forCount: true, keepGroup: keepGroup})
 }
 
+// ilikeMySQLPattern 匹配单个 ILIKE 叶子谓词 `<field> ILIKE ?`（field 为
+// crud 标识符白名单形态，可带表限定点号）。
+var ilikeMySQLPattern = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.]*) ILIKE \?`)
+
 // rewriteILikeMySQL 把 ILIKE 谓词改写为 MySQL 等价形态（#234）：
 // `<field> ILIKE ?` → `LOWER(<field>) LIKE LOWER(?)`。大小写不敏感语义
 // 等价；值仍走占位符参数化（LOWER 包住占位符，绑定值原样传入）。片段由
-// crud 白名单生成、形态固定为单谓词 `<field> ILIKE ?`，无 ILIKE 时原样返回。
+// crud 白名单生成：#413 起按叶子逐个改写——WhereGroup/OrGroup 的组合片段
+// `(title ILIKE ? OR memo ILIKE ?)` 里每个 ILIKE 都被替换，括号结构与其余
+// 条件/占位符原样保留（旧实现只取第一个匹配并丢弃其后整段，组合片段变成
+// 不闭合的 `LOWER((title) LIKE LOWER(?)`）；无 ILIKE 时原样返回。
 func rewriteILikeMySQL(query string) string {
-	i := strings.Index(query, " ILIKE ")
-	if i < 0 {
-		return query
-	}
-	return "LOWER(" + strings.TrimSpace(query[:i]) + ") LIKE LOWER(?)"
+	return ilikeMySQLPattern.ReplaceAllString(query, "LOWER($1) LIKE LOWER(?)")
 }
 
 // applySpec 按 opts 将 QuerySpec 翻译为 gorm.DB 语句。
@@ -150,7 +155,7 @@ func applySpec(db *gorm.DB, spec crud.QuerySpec, opts applyOptions) *gorm.DB {
 // 语义分支而非 `_` 丢弃；上抛会把增强不可用放大成整个查询失败）。
 func applyPagingTiebreak(db *gorm.DB) *gorm.DB {
 	st := db.Statement
-	if st == nil {
+	if st == nil || hasGroupByClause(db) {
 		return db
 	}
 	model := st.Model
@@ -165,4 +170,23 @@ func applyPagingTiebreak(db *gorm.DB) *gorm.DB {
 		return db
 	}
 	return db.Order(clause.OrderByColumn{Column: clause.Column{Name: col}, Desc: true})
+}
+
+// hasGroupByClause 报告语句是否已带 GROUP BY 子句。分组语句的主键不在分组
+// 列中，注入 ORDER BY <主键> 在 PG / MySQL（默认 ONLY_FULL_GROUP_BY）下是
+// 服务端语法/语义错误（sqlite 宽容，模块内 sqlite 测试测不到）——#414：带
+// GROUP BY 时跳过主键 tiebreaker，分组结果排序由调用方显式给分组列排序。
+func hasGroupByClause(db *gorm.DB) bool {
+	st := db.Statement
+	if st == nil {
+		return false
+	}
+	c, ok := st.Clauses[clause.GroupBy{}.Name()]
+	if !ok {
+		return false
+	}
+	if gb, isGroup := c.Expression.(clause.GroupBy); isGroup {
+		return len(gb.Columns) > 0 || len(gb.Having) > 0
+	}
+	return c.Expression != nil
 }

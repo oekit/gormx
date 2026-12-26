@@ -12,6 +12,40 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+// TestJSONTypes_ValueReturnsString 回归（#416）：Value() 必须返回 string（与
+// 官方 gorm.io/datatypes 同口径），不得返回 []byte——PG JSONB 列在
+// simple-protocol/bytea 语境下会把 []byte 编成 \x 十六进制文本导致 jsonb 解析失败。
+func TestJSONTypes_ValueReturnsString(t *testing.T) {
+	sv, err := JSONSlice[string]{"a", "b"}.Value()
+	if err != nil {
+		t.Fatalf("JSONSlice.Value: %v", err)
+	}
+	ss, ok := sv.(string)
+	if !ok {
+		t.Fatalf("JSONSlice.Value() 返回 %T, want string", sv)
+	}
+	if ss != `["a","b"]` {
+		t.Errorf("JSONSlice.Value()=%q, want %q", ss, `["a","b"]`)
+	}
+
+	mv, err := JSONMap[string, int]{"k": 1}.Value()
+	if err != nil {
+		t.Fatalf("JSONMap.Value: %v", err)
+	}
+	ms, ok := mv.(string)
+	if !ok {
+		t.Fatalf("JSONMap.Value() 返回 %T, want string", mv)
+	}
+	if ms != `{"k":1}` {
+		t.Errorf("JSONMap.Value()=%q, want %q", ms, `{"k":1}`)
+	}
+
+	// nil 仍写 NULL。
+	if nv, err := (JSONSlice[string](nil)).Value(); err != nil || nv != nil {
+		t.Errorf("nil JSONSlice.Value()=(%v,%v), want (nil,nil)", nv, err)
+	}
+}
+
 // newDatatypesDB 打开 sqlite 内存库并迁移模型（测试专用；glebarez 只在
 // _test 文件出现，不构成生产代码的驱动链接）。
 func newDatatypesDB(t *testing.T, models ...any) *gorm.DB {

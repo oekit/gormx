@@ -5,17 +5,25 @@ package tenant
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"weak"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
 )
 
-// registered 已注册实例登记（key = *gorm.DB 指针）。GORM 的回调 Register
-// 对重名不报错（追加后重编译，重复谓词静默叠加）——双重注册 fail-loud
-// 由本包自管：同一 *gorm.DB 注册两次返回 error。
+// registered 已注册实例登记（key = weak.Pointer[gorm.DB]，#415）。GORM 的
+// 回调 Register 对重名不报错（追加后重编译，重复谓词静默叠加）——双重注册
+// fail-loud 由本包自管：同一 *gorm.DB 注册两次返回 error。
+//
+// 键用弱引用而非 *gorm.DB 本身：强键会让 Close 后已无调用方引用的实例永远
+// 不可 GC（每租户/每工作区开一个库再注册的动态建库形态逐实例泄漏 *gorm.DB
+// 与底层 sql.DB 池）；弱键不阻止回收，并配 runtime.AddCleanup 在实例不可达
+// 后清掉登记项。
 var registered sync.Map
 
 // ErrAlreadyRegistered 同一 *gorm.DB 重复注册租户回调时返回。
@@ -118,7 +126,7 @@ func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error 
 			errs = append(errs, err)
 		}
 	}
-	registered.Delete(db)
+	registered.Delete(weak.Make(db))
 	if cleanupErr := errors.Join(errs...); cleanupErr != nil {
 		return errors.Join(cause, fmt.Errorf("gormx/tenant: 回滚已注册回调失败: %w", cleanupErr))
 	}
@@ -129,20 +137,24 @@ func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error 
 // 失败（重名等）返回 error——回调缺失 = 租户隔离静默失效，必须 fail-loud
 // 拒绝半注册状态启动；注册中途失败会摘除已注册回调并撤销登记，允许重试。
 //
-// 注入面：Query/Update/Delete（表模型带租户列 ⇒ 谓词无条件注入；显式
-// WithoutScope(ctx) 跳过；ctx 未声明租户且未 WithoutScope ⇒ 回调以
-// ErrNoTenant 失败，绝不静默回落 Default）；Schema 缺失（裸 Table(...) 操作
-// map 等）或显式 Table 与模型 schema 表不一致时同样 fail-closed 报
-// ErrNoTenant（除非 WithoutScope）；Create（tenant_id 零值从 ctx 回填，显式
-// 写入优先；ctx 无租户同样 ErrNoTenant，除非 WithoutScope）。软删除谓词
-// （deleted_at IS NULL）随软删除开关一并注入。
+// 注入面：Query/Row（Row()/Rows() 走独立的 gorm:row 回调链，#411）/
+// Update/Delete（表模型带租户列 ⇒ 谓词无条件注入；显式 WithoutScope(ctx)
+// 跳过；ctx 未声明租户且未 WithoutScope ⇒ 回调以 ErrNoTenant 失败，绝不
+// 静默回落 Default）；Schema 缺失（裸 Table(...) 操作 map 等）或显式 Table
+// 与模型 schema 表不一致时同样 fail-closed 报 ErrNoTenant（除非
+// WithoutScope）；Create（tenant_id 零值从 ctx 回填，显式写入优先；支持单
+// 结构体、批量 slice 与 map 形态，#412；ctx 无租户同样 ErrNoTenant，除非
+// WithoutScope）。软删除谓词（deleted_at IS NULL）随软删除开关一并注入。
 func Register(db *gorm.DB, opts ...RegisterOption) error {
 	if db == nil {
 		return errors.New("gormx/tenant: Register 需要非 nil *gorm.DB")
 	}
-	if _, dup := registered.LoadOrStore(db, struct{}{}); dup {
+	key := weak.Make(db)
+	if _, dup := registered.LoadOrStore(key, struct{}{}); dup {
 		return ErrAlreadyRegistered
 	}
+	// 实例不可达后摘除弱键登记（清理函数只捕获弱指针，不反向钉住 db）。
+	runtime.AddCleanup(db, func(k weak.Pointer[gorm.DB]) { registered.Delete(k) }, key)
 	cfg := registerConfig{column: "tenant_id", softDelete: true, callbackPrefix: "gormx:tenant"}
 	for _, opt := range opts {
 		if opt != nil {
@@ -190,17 +202,55 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		if f == nil {
 			return
 		}
-		tenantID, ok := FromContext(tx.Statement.Context)
+		ctx := tx.Statement.Context
+		tenantID, ok := FromContext(ctx)
 		if !ok {
 			failNoTenant(tx)
 			return
 		}
-		if v, zero := f.ValueOf(tx.Statement.Context, tx.Statement.ReflectValue); !zero {
-			if s, ok := v.(string); ok && s != "" {
-				return // 显式写入租户优先（跨租户搬运等高级场景，ctx 仍需有租户）
+		// #412：Before("gorm:create") 时批量 slice Create(&[]T{...}) 与
+		// Model(&T{}).Create(map) 的 ReflectValue 分别是整个 slice / map，
+		// 不是单结构体——直接 f.ValueOf 会 reflect panic（GORM 回调无
+		// recover，进程直接崩）。按形态分派：显式写入优先逐元素/逐键保留，
+		// 零值才从 ctx 回填。
+		st := tx.Statement
+		switch st.ReflectValue.Kind() {
+		case reflect.Struct:
+			if v, zero := f.ValueOf(ctx, st.ReflectValue); !explicitTenantValue(v, zero) {
+				tx.Statement.SetColumn(cfg.column, tenantID)
 			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < st.ReflectValue.Len(); i++ {
+				el := st.ReflectValue.Index(i)
+				for el.Kind() == reflect.Pointer {
+					if el.IsNil() {
+						el = reflect.Value{}
+						break
+					}
+					el = el.Elem()
+				}
+				if !el.IsValid() {
+					continue
+				}
+				switch el.Kind() {
+				case reflect.Struct:
+					if v, zero := f.ValueOf(ctx, el); explicitTenantValue(v, zero) {
+						continue
+					}
+					if setErr := f.Set(ctx, el, tenantID); setErr != nil {
+						if addErr := tx.AddError(setErr); addErr != nil {
+							return
+						}
+					}
+				case reflect.Map:
+					setMapTenant(tx, el, cfg.column, tenantID)
+				}
+			}
+		case reflect.Map:
+			setMapTenant(tx, st.ReflectValue, cfg.column, tenantID)
+		default:
+			failNoTenant(tx)
 		}
-		tx.Statement.SetColumn(cfg.column, tenantID)
 	}
 
 	var removals []func() error
@@ -224,5 +274,50 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 	if err := db.Callback().Create().Before("gorm:create").Register(nameSet, setTenant); err != nil {
 		return rollback(fmt.Errorf("gormx/tenant: 注册 Create 回调失败: %w", err))
 	}
+	// #411：Row()/Rows() 走独立的 gorm:row 回调链（与 Query 链分开），
+	// 必须同步挂 scope，否则同形态的 Model+Where 查询可绕过租户谓词。
+	removals = append(removals, func() error { return db.Callback().Row().Remove(nameScope) })
+	if err := db.Callback().Row().Before("gorm:row").Register(nameScope, scope); err != nil {
+		return rollback(fmt.Errorf("gormx/tenant: 注册 Row 回调失败: %w", err))
+	}
 	return nil
+}
+
+// explicitTenantValue 报告模型字段值是否已显式写入非空字符串租户（显式写入
+// 优先，跨租户搬运等高级场景不被 ctx 覆盖）。
+func explicitTenantValue(v any, zero bool) bool {
+	if zero {
+		return false
+	}
+	s, ok := v.(string)
+	return ok && s != ""
+}
+
+// setMapTenant 给 map 形态 Create 回填租户键（#412：Model(&T{}).Create(map)
+// 的 ReflectValue 是 map，field.ValueOf 不支持 map）。显式写入的非空字符串
+// 优先；键缺失/零值才回填。非字符串键 map 无法判定列名 ⇒ fail-closed。
+func setMapTenant(tx *gorm.DB, m reflect.Value, col, tenantID string) {
+	if m.Kind() != reflect.Map || m.IsNil() || m.Type().Key().Kind() != reflect.String {
+		failNoTenant(tx)
+		return
+	}
+	key := reflect.ValueOf(col).Convert(m.Type().Key())
+	if v := m.MapIndex(key); v.IsValid() && explicitTenantValue(v.Interface(), v.IsZero()) {
+		return
+	}
+	if st := tx.Statement; st != nil {
+		if _, ok := st.Dest.(map[string]interface{}); ok {
+			st.SetColumn(col, tenantID) // 单 map Dest：与 SetColumn 的 map 回填口径一致
+			return
+		}
+	}
+	elem := reflect.ValueOf(tenantID)
+	if !elem.Type().AssignableTo(m.Type().Elem()) {
+		if !elem.Type().ConvertibleTo(m.Type().Elem()) {
+			failNoTenant(tx)
+			return
+		}
+		elem = elem.Convert(m.Type().Elem())
+	}
+	m.SetMapIndex(key, elem)
 }

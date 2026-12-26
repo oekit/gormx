@@ -20,20 +20,22 @@ func TestSplitStatements(t *testing.T) {
 	cases := []struct {
 		name    string
 		in      string
+		opts    []SplitOption
 		wantN   int
 		wantHas []string
 	}{
-		{"两句", "CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);\n", 2, []string{"CREATE TABLE a", "INSERT INTO a"}},
-		{"注释剥离", "-- 建表\nCREATE TABLE a (id INT);\n", 1, []string{"CREATE TABLE"}},
-		{"块注释剥离", "/* header */ CREATE TABLE a (id INT);\n", 1, []string{"CREATE TABLE"}},
-		{"引号内分号", "INSERT INTO a VALUES ('x;y');\n", 1, []string{"x;y"}},
-		{"反引号", "CREATE TABLE `t;x` (id INT);\n", 1, []string{"`t;x`"}},
-		{"转义引号", "INSERT INTO a VALUES ('it\\'s');\n", 1, []string{"it\\'s"}},
-		{"尾部无分号", "CREATE TABLE a (id INT)", 1, []string{"CREATE TABLE"}},
-		{"空语句丢弃", ";\n;\nCREATE TABLE a (id INT);\n", 1, []string{"CREATE TABLE"}},
+		{"两句", "CREATE TABLE a (id INT);\nINSERT INTO a VALUES (1);\n", nil, 2, []string{"CREATE TABLE a", "INSERT INTO a"}},
+		{"注释剥离", "-- 建表\nCREATE TABLE a (id INT);\n", nil, 1, []string{"CREATE TABLE"}},
+		{"块注释剥离", "/* header */ CREATE TABLE a (id INT);\n", nil, 1, []string{"CREATE TABLE"}},
+		{"引号内分号", "INSERT INTO a VALUES ('x;y');\n", nil, 1, []string{"x;y"}},
+		{"反引号", "CREATE TABLE `t;x` (id INT);\n", nil, 1, []string{"`t;x`"}},
+		{"转义引号 MySQL 方言", "INSERT INTO a VALUES ('it\\'s');\n", []SplitOption{WithDialect("mysql")}, 1, []string{"it\\'s"}},
+		{"PG 标准串尾反斜杠", "INSERT INTO t(a) VALUES ('C:\\');\nCREATE INDEX idx_a ON t(a);\n", nil, 2, []string{"'C:\\'", "CREATE INDEX idx_a"}},
+		{"尾部无分号", "CREATE TABLE a (id INT)", nil, 1, []string{"CREATE TABLE"}},
+		{"空语句丢弃", ";\n;\nCREATE TABLE a (id INT);\n", nil, 1, []string{"CREATE TABLE"}},
 	}
 	for _, c := range cases {
-		got, serr := SplitStatements(c.in)
+		got, serr := SplitStatements(c.in, c.opts...)
 		if serr != nil {
 			t.Fatalf("SplitStatements: %v", serr)
 		}
@@ -52,6 +54,81 @@ func TestSplitStatements(t *testing.T) {
 				t.Fatalf("%s: no stmt contains %q: %#v", c.name, want, got)
 			}
 		}
+	}
+}
+
+// TestSplitStatementsDialect 回归（#417）：PG 标准串（standard_conforming_strings=on）
+// 里的尾反斜杠 `'C:\'` 闭引号必须正常闭合，后续语句不得被吞并；MySQL
+// 方言仍按反斜杠转义；两种口径下未闭合引号一律 fail-closed 返回 error。
+func TestSplitStatementsDialect(t *testing.T) {
+	pgScript := "INSERT INTO t(a) VALUES ('C:\\');\n" +
+		"CREATE INDEX idx_a ON t(a);\n" +
+		"CREATE INDEX idx_b ON t(b);\n"
+	for _, tc := range []struct {
+		name string
+		opts []SplitOption
+	}{
+		{"缺省标准 SQL 口径", nil},
+		{"显式 postgre 方言", []SplitOption{WithDialect("postgre")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmts, err := SplitStatements(pgScript, tc.opts...)
+			if err != nil {
+				t.Fatalf("SplitStatements: %v", err)
+			}
+			if len(stmts) != 3 {
+				t.Fatalf("got %d statements, want 3: %q", len(stmts), stmts)
+			}
+			if strings.Contains(stmts[0], "CREATE INDEX") {
+				t.Errorf("首语句吞并了后续 DDL: %q", stmts[0])
+			}
+		})
+	}
+
+	// MySQL 方言：反斜杠转义引号仍生效（内嵌引号不闭合）。
+	mysqlScript := "INSERT INTO a VALUES ('it\\'s');\nSELECT 1;\n"
+	stmts, err := SplitStatements(mysqlScript, WithDialect("mysql"))
+	if err != nil {
+		t.Fatalf("SplitStatements mysql: %v", err)
+	}
+	if len(stmts) != 2 || !strings.Contains(stmts[0], "it\\'s") {
+		t.Errorf("mysql 方言转义引号切分错: %q", stmts)
+	}
+
+	// 未闭合引号 fail-closed（不再静默吞并到文件尾）。
+	if _, err := SplitStatements("INSERT INTO t VALUES ('oops);"); err == nil {
+		t.Error("标准口径未闭合引号应返回 error")
+	}
+	if _, err := SplitStatements("INSERT INTO t VALUES ('oops\\');", WithDialect("mysql")); err == nil {
+		t.Error("mysql 口径尾反斜杠转义闭引号（未闭合）应返回 error")
+	}
+}
+
+// TestRunContextPostgresTargetTrailingBackslash 回归（#417）：RunContext 按
+// Options.Target 把方言传给 SplitStatements——postgre 目标下含 `'C:\'` 的
+// 脚本三条语句都执行，不会合并成一条语法错语句。
+func TestRunContextPostgresTargetTrailingBackslash(t *testing.T) {
+	db := openMigrateTestDB(t)
+	fsys := fstest.MapFS{
+		"ddl/postgre/01.sql": &fstest.MapFile{Data: []byte(
+			"CREATE TABLE pg_bs (a TEXT);\n" +
+				"INSERT INTO pg_bs(a) VALUES ('C:\\');\n" +
+				"CREATE INDEX idx_pg_bs ON pg_bs(a);\n")},
+	}
+	if err := RunContext(context.Background(), db, Options{
+		Target:  "postgre",
+		Install: []string{"01.sql"},
+		FS:      fsys,
+		Root:    "ddl",
+	}); err != nil {
+		t.Fatalf("RunContext(postgre 尾反斜杠脚本): %v", err)
+	}
+	var v string
+	if err := db.Raw("SELECT a FROM pg_bs").Scan(&v).Error; err != nil {
+		t.Fatalf("读回插入行: %v", err)
+	}
+	if v != "C:\\" {
+		t.Errorf("a=%q, want %q", v, "C:\\")
 	}
 }
 

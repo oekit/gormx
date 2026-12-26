@@ -5,8 +5,10 @@ package tenant
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -436,6 +438,11 @@ func TestRegisterPartialFailureRollsBack(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"Row 阶段失败", func(t *testing.T, db *gorm.DB) {
+			if err := db.Callback().Row().After("gorm:row").Register(scopeName, func(*gorm.DB) {}); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -456,6 +463,7 @@ func TestRegisterPartialFailureRollsBack(t *testing.T) {
 				{"Query", db.Callback().Query().Get},
 				{"Update", db.Callback().Update().Get},
 				{"Delete", db.Callback().Delete().Get},
+				{"Row", db.Callback().Row().Get},
 			} {
 				if caseCB.get(scopeName) != nil {
 					t.Fatalf("%s 回调未在失败回滚中摘除", caseCB.name)
@@ -488,6 +496,204 @@ func TestRegisterPartialFailureRollsBack(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRegisterRowQueriesScoped 回归（#411）：Row()/Rows() 走独立的 gorm:row
+// 回调链，此前未挂租户 scope——带租户 ctx 可跨租户读、无租户 ctx 也静默放行。
+// 修复后 Row/Rows 与 Take/Find 同口径：acme 只见己行、无租户 ctx fail-closed
+// 报 ErrNoTenant。
+func TestRegisterRowQueriesScoped(t *testing.T) {
+	db := openDB(t)
+	if err := Register(db); err != nil {
+		t.Fatal(err)
+	}
+	bg := context.Background()
+	acme := NewContext(bg, "acme")
+	escape := WithoutScope(bg)
+	globexRow := tenantRow{TenantID: "globex", Note: "secret-of-globex"}
+	acmeRow := tenantRow{TenantID: "acme", Note: "acme-data"}
+	for _, row := range []*tenantRow{&globexRow, &acmeRow} {
+		if err := db.WithContext(escape).Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 对照：Take 已注入谓词（acme 看不到 globex 行）。
+	var got tenantRow
+	if err := db.WithContext(acme).Where("id = ?", globexRow.ID).Take(&got).Error; !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("control Take(acme, globex): want ErrRecordNotFound, got %v", err)
+	}
+
+	// Row() 带 acme ctx 读 globex 行：谓词过滤后无行（不得读出 globex 数据）。
+	row := db.WithContext(acme).Model(&tenantRow{}).Where("id = ?", globexRow.ID).Select("note").Row()
+	if row != nil {
+		var note string
+		if err := row.Scan(&note); err == nil {
+			t.Fatalf("LEAK: Row() 跨租户读出 note=%q", note)
+		}
+	}
+
+	// Row() 带 acme ctx 读本租户行：正常可读。
+	row = db.WithContext(acme).Model(&tenantRow{}).Where("id = ?", acmeRow.ID).Select("note").Row()
+	if row == nil {
+		t.Fatal("Row() 读本租户行返回 nil")
+	}
+	var note string
+	if err := row.Scan(&note); err != nil {
+		t.Fatalf("Row() 读本租户行: %v", err)
+	}
+	if note != "acme-data" {
+		t.Fatalf("Row() note=%q, want acme-data", note)
+	}
+
+	// Rows() 带 acme ctx：只见 acme 行（globex 行不可见）。
+	rows, err := db.WithContext(acme).Model(&tenantRow{}).Select("tenant_id", "note").Rows()
+	if err != nil {
+		t.Fatalf("Rows(acme): %v", err)
+	}
+	defer rows.Close()
+	seen := map[string]string{}
+	for rows.Next() {
+		var tid, nt string
+		if scanErr := rows.Scan(&tid, &nt); scanErr != nil {
+			t.Fatalf("Rows scan: %v", scanErr)
+		}
+		seen[tid] = nt
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		t.Fatalf("Rows err: %v", rowsErr)
+	}
+	if _, leaked := seen["globex"]; leaked {
+		t.Fatalf("LEAK: Rows(acme) 看到 globex 行: %v", seen)
+	}
+	if seen["acme"] != "acme-data" {
+		t.Fatalf("Rows(acme) 未见 acme 行: %v", seen)
+	}
+
+	// 无租户 ctx：Row()/Rows() 一律 fail-closed（不得静默返回数据）。
+	if _, noTenantErr := db.WithContext(bg).Model(&tenantRow{}).Where("id = ?", globexRow.ID).Select("note").Rows(); !errors.Is(noTenantErr, ErrNoTenant) {
+		t.Fatalf("Rows(无租户 ctx) 应报 ErrNoTenant, got %v", noTenantErr)
+	}
+	row = db.WithContext(bg).Model(&tenantRow{}).Where("id = ?", globexRow.ID).Select("note").Row()
+	if row != nil {
+		var nt string
+		if noTenantScanErr := row.Scan(&nt); noTenantScanErr == nil {
+			t.Fatalf("LEAK: Row(无租户 ctx) 读出 note=%q（应 fail-closed）", nt)
+		}
+	}
+
+	// 逃生门：WithoutScope 的 Row()/Rows() 见全部。
+	all, err := db.WithContext(escape).Model(&tenantRow{}).Select("tenant_id").Rows()
+	if err != nil {
+		t.Fatalf("Rows(WithoutScope): %v", err)
+	}
+	defer all.Close()
+	n := 0
+	for all.Next() {
+		n++
+	}
+	if n != 2 {
+		t.Fatalf("Rows(WithoutScope) 行数=%d, want 2", n)
+	}
+}
+
+// TestRegisterBatchAndMapCreateBackfill 回归（#412）：批量 slice
+// Create(&[]T{...}) 与 Model(&T{}).Create(map) 在 Create 回调里 ReflectValue
+// 是整个 slice/map，此前直接 f.ValueOf 触发 reflect panic（进程崩溃）。修复
+// 后逐元素/逐键回填 tenant_id（显式写入优先），无租户 ctx 仍 ErrNoTenant。
+func TestRegisterBatchAndMapCreateBackfill(t *testing.T) {
+	db := openDB(t)
+	if err := Register(db); err != nil {
+		t.Fatal(err)
+	}
+	bg := context.Background()
+	acme := NewContext(bg, "acme")
+	escape := WithoutScope(bg)
+
+	users := []tenantRow{{Note: "a"}, {Note: "b"}}
+	if err := db.WithContext(acme).Create(&users).Error; err != nil {
+		t.Fatalf("批量 slice Create: %v", err)
+	}
+	for i, u := range users {
+		if u.TenantID != "acme" {
+			t.Fatalf("批量 slice[%d] tenant_id=%q, want acme", i, u.TenantID)
+		}
+	}
+
+	// 批量内显式写入优先，零值元素仍回填。
+	mixed := []tenantRow{{TenantID: "globex", Note: "g"}, {Note: "c"}}
+	if err := db.WithContext(acme).Create(&mixed).Error; err != nil {
+		t.Fatalf("批量 slice 混写 Create: %v", err)
+	}
+	if mixed[0].TenantID != "globex" {
+		t.Fatalf("显式 tenant_id=%q 被覆盖", mixed[0].TenantID)
+	}
+	if mixed[1].TenantID != "acme" {
+		t.Fatalf("零值元素 tenant_id=%q, want acme", mixed[1].TenantID)
+	}
+
+	// Model(&T{}).Create(map)：map 键回填。
+	if err := db.WithContext(acme).Model(&tenantRow{}).Create(map[string]any{"note": "m"}).Error; err != nil {
+		t.Fatalf("Model.Create(map): %v", err)
+	}
+	var mrow tenantRow
+	if err := db.WithContext(escape).Where("note = ?", "m").First(&mrow).Error; err != nil {
+		t.Fatalf("读回 map create 行: %v", err)
+	}
+	if mrow.TenantID != "acme" {
+		t.Fatalf("map create tenant_id=%q, want acme", mrow.TenantID)
+	}
+
+	// map 显式写入优先。
+	if err := db.WithContext(acme).Model(&tenantRow{}).Create(map[string]any{"tenant_id": "globex", "note": "mg"}).Error; err != nil {
+		t.Fatalf("Model.Create(map 显式): %v", err)
+	}
+	var grow tenantRow
+	if err := db.WithContext(escape).Where("note = ?", "mg").First(&grow).Error; err != nil {
+		t.Fatal(err)
+	}
+	if grow.TenantID != "globex" {
+		t.Fatalf("map 显式 tenant_id=%q 被覆盖", grow.TenantID)
+	}
+
+	// 无租户 ctx：两种形态都 fail-closed ErrNoTenant（不得 panic/落库）。
+	if err := db.WithContext(bg).Create(&[]tenantRow{{Note: "no-tenant"}}).Error; !errors.Is(err, ErrNoTenant) {
+		t.Fatalf("批量 slice 无租户 ctx 应报 ErrNoTenant, got %v", err)
+	}
+	if err := db.WithContext(bg).Model(&tenantRow{}).Create(map[string]any{"note": "no-tenant"}).Error; !errors.Is(err, ErrNoTenant) {
+		t.Fatalf("map Create 无租户 ctx 应报 ErrNoTenant, got %v", err)
+	}
+}
+
+// TestRegisterRegistryDoesNotRetainClosedDB 回归（#415）：registered 此前用
+// *gorm.DB 作强键，Close 且丢弃的实例永不可 GC。改用弱键 + runtime.AddCleanup
+// 后，登记表不再钉住实例——仅以 weak.Pointer 观察时 GC 后实例即可回收。
+// （不用 SetFinalizer 观察：gorm.DB 内部有引用环，带 finalizer 的环本身不保证
+// 触发 finalizer，与登记表无关。）
+func TestRegisterRegistryDoesNotRetainClosedDB(t *testing.T) {
+	var wp weak.Pointer[gorm.DB]
+	func() {
+		db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wp = weak.Make(db)
+		if err := Register(db); err != nil {
+			t.Fatal(err)
+		}
+		if raw, err := db.DB(); err == nil {
+			_ = raw.Close()
+		}
+	}()
+
+	for i := 0; i < 100; i++ {
+		runtime.GC()
+		if wp.Value() == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("closed+dropped *gorm.DB 仍被 tenant.Register 全局登记持有（弱引用未清空）")
 }
 
 // TestNormalizeAndKey 归一单出口与复合键形态。

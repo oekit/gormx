@@ -130,7 +130,7 @@ func execScript(ctx context.Context, d *gorm.DB, opts Options, script string) er
 	}
 	logx.Delegating("gormx.migrate").Info("执行数据库脚本", "script", path)
 
-	stmts, err := SplitStatements(string(content))
+	stmts, err := SplitStatements(string(content), WithDialect(opts.Target))
 	if err != nil {
 		return bizerrors.Wrapf(err, "SQL 切分失败 %s", path)
 	}
@@ -661,16 +661,47 @@ func mysqlErrorNumberOne(err error) (uint16, bool) {
 	return 0, false
 }
 
+// SplitOption 配置 SplitStatements 的词法策略（#417）。
+type SplitOption func(*splitConfig)
+
+type splitConfig struct {
+	backslashEscapes bool
+}
+
+// WithDialect 按目标方言选择字符串字面量转义策略（#417）：
+//   - mysql / mariadb：开启反斜杠转义（`'it\'s'` 内嵌引号不闭合，MySQL 语义）；
+//   - 其余（postgres / postgre / sqlite 及缺省）：关闭反斜杠转义——标准 SQL
+//     下反斜杠是普通字符（PG standard_conforming_strings=on 默认），`'C:\'`
+//     的闭引号正常闭合，不会吞并后续语句。
+func WithDialect(dialect string) SplitOption {
+	d := strings.ToLower(strings.TrimSpace(dialect))
+	return func(c *splitConfig) {
+		c.backslashEscapes = strings.HasPrefix(d, "mysql") || strings.HasPrefix(d, "mariadb")
+	}
+}
+
 // SplitStatements 把 SQL 文件切成单条语句。
 //
 // 规则（与 Spring 复刻消费方 splitStatements 同规则）：
 //   - `--` 行注释、`/* */` 块注释被剥离（随语句一起丢弃）
-//   - 单引号 / 双引号 / 反引号内的分号不切分（反斜杠转义引号可正确跳过）
+//   - 单引号 / 双引号 / 反引号内的分号不切分
+//   - 反斜杠转义引号仅在 WithDialect("mysql"/"mariadb") 下生效；缺省按标准
+//     SQL 口径把反斜杠当字面量（PG 标准串 `'C:\'` 的闭引号正常闭合，#417）
+//   - 未闭合的引号 fail-closed 返回 error（与未闭合块注释 #230 同口径，不再
+//     静默吞并到文件尾）
 //   - 以 `;` 结尾为一条语句；空语句丢弃
+//
+// RunContext 经 WithDialect(opts.Target) 自动按目标方言分派。
 //
 // ⚠️ 不支持 DELIMITER / 存储过程脚本（#104，见包文档「已知局限」）：
 // 没有 DELIMITER 状态机，过程体内的分号会被当作语句终止符逐条拆出。
-func SplitStatements(content string) ([]string, error) {
+func SplitStatements(content string, opts ...SplitOption) ([]string, error) {
+	cfg := splitConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	var statements []string
 	var code strings.Builder
 
@@ -709,10 +740,12 @@ func SplitStatements(content string) ([]string, error) {
 		case c == '\'' || c == '"' || c == '`':
 			// 引号内原样保留
 			quote := c
+			start := i
 			code.WriteRune(c)
 			i++
+			closed := false
 			for i < len(runes) {
-				if runes[i] == '\\' && i+1 < len(runes) {
+				if cfg.backslashEscapes && runes[i] == '\\' && i+1 < len(runes) {
 					code.WriteRune(runes[i])
 					code.WriteRune(runes[i+1])
 					i += 2
@@ -721,9 +754,13 @@ func SplitStatements(content string) ([]string, error) {
 				code.WriteRune(runes[i])
 				if runes[i] == quote {
 					i++
+					closed = true
 					break
 				}
 				i++
+			}
+			if !closed {
+				return nil, bizerrors.Newf("未闭合的 %c 引号(第 %d 列附近)——脚本不完整,拒绝执行", quote, start+1)
 			}
 		case c == ';':
 			if strings.TrimSpace(code.String()) != "" {

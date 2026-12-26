@@ -69,6 +69,27 @@ func TestPaginate_SharedRequestConcurrentRace(t *testing.T) {
 	}
 }
 
+// TestPaginate_GroupBySkipsPrimaryKeyTiebreak 回归（#414）：GROUP BY 语句的
+// 主键不在分组列中，注入 ORDER BY <主键> 在 PG / MySQL ONLY_FULL_GROUP_BY
+// 下报错；applyPrimaryKeyTiebreak 必须跳过，无 GROUP BY 的对照仍注入。
+func TestPaginate_GroupBySkipsPrimaryKeyTiebreak(t *testing.T) {
+	db := newTestDB(t, &TestBase{})
+	dry := db.Session(&gorm.Session{DryRun: true})
+
+	grouped := dry.Model(&TestBase{}).Group("name").Offset(0).Limit(10)
+	if !hasGroupByClause(grouped) {
+		t.Fatal("测试前提失败：GroupBy 子句未挂上")
+	}
+	if got := applyPrimaryKeyTiebreak(grouped); hasOrderBy(got) {
+		t.Errorf("带 GROUP BY 的分页语句不得注入主键 ORDER BY")
+	}
+
+	control := dry.Model(&TestBase{}).Offset(0).Limit(10)
+	if got := applyPrimaryKeyTiebreak(control); !hasOrderBy(got) {
+		t.Errorf("无 GROUP BY 的分页语句应注入主键 tiebreaker")
+	}
+}
+
 // ---- #95：无 ORDER BY 的分页注入主键 tiebreaker ----
 
 // TestPaginate_InjectsPrimaryKeyTiebreak 回归（#95）：不挂 Order 直接分页时
