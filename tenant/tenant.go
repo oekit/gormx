@@ -2,8 +2,8 @@
 //
 // scoper（#102）是**调用侧逐查询**显式 Scopes(rule.Scope(...)) 的行级可见
 // 面；本包是**存储层强制注入**面：经 Register 挂上 GORM 回调后，谓词
-// tenant_id = tenant.Lookup(ctx) 进每个 Query/Update/Delete——新查询漏挂
-// 从「安全事故」变「不可能」。安全级谓词不能靠每个调用点记得挂。
+// tenant_id = tenant.Lookup(ctx) 进每个 Query/Row/Update/Delete——新查询
+// 漏挂从「安全事故」变「不可能」。安全级谓词不能靠每个调用点记得挂。
 //
 // 机制要点（提出方 argus v8.0.0 生产实证，50+ 仓轮询/多租户任务流水在役）：
 //
@@ -21,7 +21,8 @@
 //   - 软删除谓词同事注入：表带 deleted_at 列且 ctx 未 WithDeleted ⇒
 //     deleted_at IS NULL；逃生门 WithDeleted 供清理/恢复/取证面；
 //   - Create 回填：tenant_id 零值时从 ctx 归一值回填，显式写入优先（显式
-//     写入同样要求 ctx 有租户，否则须 WithoutScope）；
+//     写入同样要求 ctx 有租户，否则须 WithoutScope）；单结构体、批量
+//     slice（Create(&[]T{...})）与 map（Model(&T{}).Create(map)）同口径；
 //   - 注册 fail-loud：回调重名/失败即返回 error——回调缺失 = 租户隔离
 //     静默失效，必须拒绝半注册状态启动；注册中途失败会摘除已注册回调并
 //     撤销登记，不留半注册状态；

@@ -50,7 +50,10 @@ import (
 // 包装方法；encoding/json 对本类型按切片原生编解码（API 序列化同样直接）。
 type JSONSlice[T any] []T
 
-// Value 实现 driver.Valuer：nil 写 NULL，其余写 JSON 文档（[]byte）。
+// Value 实现 driver.Valuer：nil 写 NULL，其余写 JSON 文档（string，与官方
+// gorm.io/datatypes 的 JSON.Value 同口径，#416）。不返回 []byte：PG 上本列
+// 声明为 JSONB，而 pgx 对 []byte 按 bytea 编码（simple protocol 等语境下
+// 发送 \x 十六进制文本 ⇒ jsonb 解析失败）；string 走 JSON 文本编码。
 // 序列化失败（T 含不可序列化类型）返回 error，由 GORM 显式报错。
 func (s JSONSlice[T]) Value() (driver.Value, error) {
 	if s == nil {
@@ -60,7 +63,7 @@ func (s JSONSlice[T]) Value() (driver.Value, error) {
 	if err != nil {
 		return nil, bizerrors.Wrapf(err, "datatypes.JSONSlice: marshal")
 	}
-	return b, nil
+	return string(b), nil
 }
 
 // Scan 实现 sql.Scanner：NULL 置 nil；[]byte/string 按文档 unmarshal；
@@ -107,7 +110,8 @@ func (JSONSlice[T]) GormDBDataType(db *gorm.DB, field *schema.Field) string {
 // K 需为 json 可编码的键类型（string 或整数键——encoding/json 原生支持）。
 type JSONMap[K comparable, V any] map[K]V
 
-// Value 实现 driver.Valuer：nil 写 NULL，其余写 JSON 文档。
+// Value 实现 driver.Valuer：nil 写 NULL，其余写 JSON 文档（string，与
+// JSONSlice 及官方 datatypes 同口径，#416）。
 func (m JSONMap[K, V]) Value() (driver.Value, error) {
 	if m == nil {
 		return nil, nil
@@ -116,7 +120,7 @@ func (m JSONMap[K, V]) Value() (driver.Value, error) {
 	if err != nil {
 		return nil, bizerrors.Wrapf(err, "datatypes.JSONMap: marshal")
 	}
-	return b, nil
+	return string(b), nil
 }
 
 // Scan 实现 sql.Scanner：NULL 置 nil；非法 JSON 显式报错（不吞零值）。
