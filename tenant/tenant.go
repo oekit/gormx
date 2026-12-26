@@ -26,6 +26,9 @@
 //   - 注册 fail-loud：回调重名/失败即返回 error——回调缺失 = 租户隔离
 //     静默失效，必须拒绝半注册状态启动；注册中途失败会摘除已注册回调并
 //     撤销登记，不留半注册状态；
+//   - Row() fail-closed 形态（#421）：Row 链以 ErrNoTenant 失败时 Row() 仍
+//     返回非 nil *sql.Row——.Scan 返回 sql.ErrNoRows（不 panic、不读任何
+//     数据），ErrNoTenant 留在链上 db.Error；Rows() 返回 (nil, ErrNoTenant)；
 //   - Raw/Exec 裸 SQL 不经过回调：裸 SQL 站点的租户条件须手工拼（与
 //     scoper 相同的治理口径声明）。
 //
