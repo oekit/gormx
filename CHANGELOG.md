@@ -1,5 +1,11 @@
 
 
+## [v0.22.1] — 2026-12-26
+
+- 修复租户隔离与写入回归：Row()/Rows() 补挂租户回调、批量 slice/map Create 不再 reflect panic、registered 弱引用不再持有已关闭 *gorm.DB；修复 gormrepo 在 MySQL 下 WhereGroup/OrGroup 的 ILIKE 改写与 GROUP BY 分页注入非法 ORDER BY；datatypes Value() 改返回 string 对齐 PG JSONB，migrate.SplitStatements 增加方言感知并对未闭合引号 fail-closed（#411 #412 #413 #414 #415 #416 #417）
+
+关联问题单：gormx#411、gormx#412、gormx#413、gormx#414、gormx#415、gormx#416、gormx#417。
+
 ## [v0.22.0] — 2026-12-23
 
 - BREAKING(tenant): Schema nil 或显式 Table 与模型 schema 不一致时除非 WithoutScope 返回 ErrNoTenant（堵跨租户 fail-open）；注册失败回滚清理
