@@ -4,6 +4,7 @@ package tenant
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"runtime"
 	"testing"
@@ -571,8 +572,17 @@ func TestRegisterRowQueriesScoped(t *testing.T) {
 	}
 
 	// 无租户 ctx：Row()/Rows() 一律 fail-closed（不得静默返回数据）。
-	if _, noTenantErr := db.WithContext(bg).Model(&tenantRow{}).Where("id = ?", globexRow.ID).Select("note").Rows(); !errors.Is(noTenantErr, ErrNoTenant) {
+	noTenantRows, noTenantErr := db.WithContext(bg).Model(&tenantRow{}).Where("id = ?", globexRow.ID).Select("note").Rows()
+	if !errors.Is(noTenantErr, ErrNoTenant) {
 		t.Fatalf("Rows(无租户 ctx) 应报 ErrNoTenant, got %v", noTenantErr)
+	}
+	if noTenantRows != nil {
+		// 失败路径理论上是 nil；若不 nil 也要收尾并判失败（不静默）。
+		defer func() { _ = noTenantRows.Close() }()
+		if rowsErr := noTenantRows.Err(); rowsErr != nil {
+			t.Logf("Rows(无租户 ctx) rows.Err(): %v", rowsErr)
+		}
+		t.Fatalf("Rows(无租户 ctx) 应返回 nil *sql.Rows，got %v", noTenantRows)
 	}
 	row = db.WithContext(bg).Model(&tenantRow{}).Where("id = ?", globexRow.ID).Select("note").Row()
 	if row != nil {
@@ -592,8 +602,54 @@ func TestRegisterRowQueriesScoped(t *testing.T) {
 	for all.Next() {
 		n++
 	}
+	if err := all.Err(); err != nil {
+		t.Fatalf("Rows(WithoutScope) rows.Err(): %v", err)
+	}
 	if n != 2 {
 		t.Fatalf("Rows(WithoutScope) 行数=%d, want 2", n)
+	}
+}
+
+// TestRegisterRowWithoutTenantCtxScanSafe 回归（#421）：无租户 ctx 下 Row()
+// 此前返回 nil *sql.Row（gorm Row() 在回调报错后 Statement.Dest 不是
+// *sql.Row 即返回 nil），调用方照 GORM 文档写法紧接 .Scan/.Err 直接 nil 解
+// 引用 panic。修复后 Row 链 fail-closed 返回非 nil *sql.Row：.Scan 返回
+// sql.ErrNoRows、.Err 不 panic、读不到任何数据，且链上 q.Error 仍可
+// errors.Is 判定 ErrNoTenant。
+func TestRegisterRowWithoutTenantCtxScanSafe(t *testing.T) {
+	db := openDB(t)
+	if err := Register(db); err != nil {
+		t.Fatal(err)
+	}
+	bg := context.Background()
+	escape := WithoutScope(bg)
+	globexRow := tenantRow{TenantID: "globex", Note: "secret-of-globex"}
+	if err := db.WithContext(escape).Create(&globexRow).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	q := db.WithContext(bg).Model(&tenantRow{}).Where("id = ?", globexRow.ID).Select("tenant_id", "note")
+	row := q.Row()
+	if row == nil {
+		t.Fatal("Row(无租户 ctx) 返回 nil *sql.Row：调用方 .Scan/.Err 会 nil 解引用 panic")
+	}
+	// 可安全调用 .Err()（不 panic）。
+	if err := row.Err(); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		t.Logf("row.Err(): %v", err)
+	}
+	var tid, note string
+	scanErr := row.Scan(&tid, &note)
+	if scanErr == nil {
+		t.Fatalf("LEAK: Row(无租户 ctx) Scan 成功，读到 tenant_id=%q note=%q", tid, note)
+	}
+	if !errors.Is(scanErr, sql.ErrNoRows) {
+		t.Fatalf("Row(无租户 ctx).Scan 应返回 sql.ErrNoRows, got %v", scanErr)
+	}
+	if tid != "" || note != "" {
+		t.Fatalf("LEAK: Row(无租户 ctx) Scan 失败仍写入 tenant_id=%q note=%q", tid, note)
+	}
+	if !errors.Is(q.Error, ErrNoTenant) {
+		t.Fatalf("Row(无租户 ctx) 链上 q.Error 应可识别 ErrNoTenant, got %v", q.Error)
 	}
 }
 

@@ -116,6 +116,45 @@ func failNoTenant(tx *gorm.DB) {
 	}
 }
 
+// emptyRowQuery 是 Row 链 fail-closed 时交给调用方 .Scan 的空结果查询：派生表
+// 带别名在 SQLite/PostgreSQL/MySQL 均合法，WHERE 1 = 0 恒无行。
+const emptyRowQuery = "SELECT NULL FROM (SELECT 1) AS gormx_tenant_empty WHERE 1 = 0"
+
+// failClosedRow 让 Row() 在租户回调 fail-closed 后仍返回非 nil *sql.Row（#421）。
+// gorm 的 Row() 只在 Statement.Dest 是 *sql.Row 时返回它；回调报错后
+// callbacks.RowQuery 见 db.Error != nil 直接跳过、Dest 保持非 *sql.Row，Row()
+// 于是返回 nil，调用方照 GORM 文档写法紧接 .Scan/.Err 即 nil 解引用 panic。
+// 这里用空结果查询取得真实 *sql.Row：.Scan 返回 sql.ErrNoRows、不 panic、
+// 不读取任何数据；ErrNoTenant 仍在 db.Error 上可诊断。DryRun 下 gorm 的
+// Row() 本就返回 nil（并记 ErrDryRunModeUnsupported），不在此发查询。
+func failClosedRow(tx *gorm.DB) {
+	st := tx.Statement
+	if st == nil || st.ConnPool == nil || tx.DryRun {
+		return
+	}
+	row := st.ConnPool.QueryRowContext(st.Context, emptyRowQuery)
+	if row == nil {
+		return
+	}
+	// 先自扫一次拿 ErrNoRows 并立即关闭底层 rows 释放连接；再交给调用方的
+	// .Scan 仍是 sql.ErrNoRows（与普通 Row() 被 Scan 两次同形态）。
+	_ = row.Scan(new(any))
+	st.Dest = row
+}
+
+// singleRowQuery 报告当前 Row 回调链来自 Row()（true）还是 Rows()（false）：
+// gorm 的 Row() 设 Setting "rows"=false、Rows() 设 true（callbacks.RowQuery
+// 同口径；缺失时按单行处理）。只有 Row() 需补非 nil *sql.Row，Rows() 的
+// fail-closed 保持既有 (nil, ErrNoTenant) 语义。
+func singleRowQuery(tx *gorm.DB) bool {
+	v, ok := tx.Get("rows")
+	if !ok {
+		return true
+	}
+	isRows, ok := v.(bool)
+	return !ok || !isRows
+}
+
 // rollbackCallbacks 逆序摘除本次 Register 已触达的回调并清 registered 登记。
 // 注册中途失败若不清理：registered 仍占位导致后续重试恒 ErrAlreadyRegistered，
 // 且已挂上的 Query/Update/Delete 回调构成半注册状态（隔离面不完整却已生效）。
@@ -145,6 +184,11 @@ func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error 
 // WithoutScope）；Create（tenant_id 零值从 ctx 回填，显式写入优先；支持单
 // 结构体、批量 slice 与 map 形态，#412；ctx 无租户同样 ErrNoTenant，除非
 // WithoutScope）。软删除谓词（deleted_at IS NULL）随软删除开关一并注入。
+//
+// Row() fail-closed 形态（#421）：Row 链以 ErrNoTenant 失败时 Row() 仍返回
+// 非 nil *sql.Row——其 .Scan 返回 sql.ErrNoRows（不 panic、不读任何数据），
+// ErrNoTenant 仍在链上 db.Error（如 q := db...; row := q.Row(); q.Error）。
+// Rows() 保持返回 (nil, ErrNoTenant)。
 func Register(db *gorm.DB, opts ...RegisterOption) error {
 	if db == nil {
 		return errors.New("gormx/tenant: Register 需要非 nil *gorm.DB")
@@ -276,8 +320,16 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 	}
 	// #411：Row()/Rows() 走独立的 gorm:row 回调链（与 Query 链分开），
 	// 必须同步挂 scope，否则同形态的 Model+Where 查询可绕过租户谓词。
+	// #421：Row 链 fail-closed 时还要挂上非 nil *sql.Row，否则 gorm 的 Row()
+	// 因 Dest 不是 *sql.Row 返回 nil，调用方 .Scan/.Err 即 nil 解引用 panic。
+	rowScope := func(tx *gorm.DB) {
+		scope(tx)
+		if errors.Is(tx.Error, ErrNoTenant) && singleRowQuery(tx) {
+			failClosedRow(tx)
+		}
+	}
 	removals = append(removals, func() error { return db.Callback().Row().Remove(nameScope) })
-	if err := db.Callback().Row().Before("gorm:row").Register(nameScope, scope); err != nil {
+	if err := db.Callback().Row().Before("gorm:row").Register(nameScope, rowScope); err != nil {
 		return rollback(fmt.Errorf("gormx/tenant: 注册 Row 回调失败: %w", err))
 	}
 	return nil
