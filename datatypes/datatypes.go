@@ -82,10 +82,6 @@ func (s *JSONSlice[T]) Scan(src any) error {
 	default:
 		return bizerrors.Newf("datatypes.JSONSlice: unsupported source type %T", src)
 	}
-	if len(b) == 0 {
-		*s = nil
-		return nil
-	}
 	var out []T
 	if err := json.Unmarshal(b, &out); err != nil {
 		return bizerrors.Wrapf(err, "datatypes.JSONSlice: unmarshal %q", string(b))
@@ -137,10 +133,6 @@ func (m *JSONMap[K, V]) Scan(src any) error {
 		b = []byte(v)
 	default:
 		return bizerrors.Newf("datatypes.JSONMap: unsupported source type %T", src)
-	}
-	if len(b) == 0 {
-		*m = nil
-		return nil
 	}
 	var out map[K]V
 	if err := json.Unmarshal(b, &out); err != nil {
