@@ -1,5 +1,12 @@
 
 
+## [v0.22.3] — 2026-12-27
+
+- gormrepo/tenant: 堵 Or 条件跨租户旁路——用户条件合并为单个括号组、注册谓词整体 AND 安全谓词（#426）
+- singleton: 构造器缺 db 参数 fail-loud，不再静默延迟报错（#427）
+
+关联问题单：gormx#426、gormx#427。
+
 ## [v0.22.2] — 2026-12-26
 
 - 修复 tenant.Row() 在无租户 ctx（fail-closed）时返回 nil *sql.Row 导致调用方 .Scan 解引用 panic：Row 链失败路径返回非 nil *sql.Row 且错误可诊断（ErrNoTenant 仍在 db.Error）（#421）
