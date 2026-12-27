@@ -1,5 +1,11 @@
 
 
+## [v0.22.6] — 2026-12-28
+
+- fix: SplitStatements 剥离块注释补空白防词元粘连；JSONSlice/JSONMap.Scan 空文本显式报错（#440 #442）
+
+关联问题单：gormx#440、gormx#442。
+
 ## [v0.22.5] — 2026-12-28
 
 - docs: 修正 sqlitedrv 迁移说明与 gormrepo 多租户示例占位说明（#432）
