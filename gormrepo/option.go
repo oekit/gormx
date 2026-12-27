@@ -69,5 +69,10 @@ func (r *GormRepository[T, ID]) scopedDB(ctx context.Context) (*gorm.DB, error) 
 		}
 		return db, nil
 	}
-	return db.Scopes(scope), nil
+	// #426：直接调用 scope（立即落进 WHERE 首位），不再走 db.Scopes 的延迟
+	// 合并——延迟作用域在用户 Where/Or 之后才追加，GORM 的 clause.Where 会把它
+	// 拼成 `name = ? OR code = ? AND tenant_id = ?`，租户谓词被 OR 化而失效。
+	// 用户条件由 applySpec 整体包成单个括号组（见 query.go），恒为
+	// `tenant AND (user-group)`。
+	return scope(db), nil
 }
