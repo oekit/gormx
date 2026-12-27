@@ -3,6 +3,7 @@
 package tenant
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"reflect"
@@ -115,11 +116,15 @@ type groupedExpr struct {
 }
 
 func (g groupedExpr) Build(builder clause.Builder) {
-	// builder.WriteByte 的 error 返回在 clause.Builder 上仅为接口签名，gorm
-	// 内置 clause 同样直接忽略；显式丢弃以满足 errcheck。
-	_ = builder.WriteByte('(')
+	// builder.WriteByte 的 error 返回在 clause.Builder 上仅为接口签名（实际不会
+	// 失败）；仍显式判错以满足 errcheck 与代码模式门禁。
+	if err := builder.WriteByte('('); err != nil {
+		return
+	}
 	g.inner.Build(builder)
-	_ = builder.WriteByte(')')
+	if err := builder.WriteByte(')'); err != nil {
+		return
+	}
 }
 
 // prependScopedPredicates 把安全谓词（tenant_id = ?、deleted_at IS NULL）放到
@@ -182,8 +187,13 @@ func failClosedRow(tx *gorm.DB) {
 	}
 	// 先自扫一次拿 ErrNoRows 并立即关闭底层 rows 释放连接；再交给调用方的
 	// .Scan 仍是 sql.ErrNoRows（与普通 Row() 被 Scan 两次同形态）。
-	_ = row.Scan(new(any))
+	// 自扫的 ErrNoRows 是预期结果；连接/上下文级错误也不在此覆盖 ErrNoTenant，
+	// Dest 已就位后调用方紧随的 .Scan 会再次拿到同一错误。
+	scanErr := row.Scan(new(any))
 	st.Dest = row
+	if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+		return
+	}
 }
 
 // singleRowQuery 报告当前 Row 回调链来自 Row()（true）还是 Rows()（false）：
