@@ -2,6 +2,7 @@ package gormrepo
 
 import (
 	"regexp"
+	"strings"
 
 	"github.com/oekit/gormx"
 	"github.com/oekit/gormx/crud"
@@ -66,30 +67,24 @@ func rewriteILikeMySQL(query string) string {
 }
 
 // applySpec 按 opts 将 QuerySpec 翻译为 gorm.DB 语句。
-// AND 条件逐条 Where（等价原 gormx.FilterBuilder.Apply 语义），
-// OR 条件走 gorm Or()，值全部占位符参数化（片段由根包白名单生成）。
+// 用户条件（AND 链 + OR 链）整体渲染为**单个带括号的 WHERE 表达式**
+// （值全部占位符参数化，片段由根包白名单生成）：
+//
+//   - #234：ILIKE 方言分派——crud.Query 是存储后端无关的构建器，ILIKE 在
+//     白名单里按中性片段渲染；PostgreSQL/SQLite 原生支持，MySQL 没有
+//     ILIKE（裸拼直接语法错）。此处是唯一知道方言的消费点：MySQL 下改写为
+//     LOWER(field) LIKE LOWER(?)（语义等价的大小写不敏感匹配，占位符参数
+//     原样保留）。SQLite/PG 及未知方言原样透传。
+//   - #426：不再逐条 Where/Or 平铺进 GORM——clause.Where 对多 exprs 平铺
+//     拼接，Or 会与并存的隔离 scope（tenant_id = ?）形成
+//     `name = ? OR code = ? AND tenant_id = ?` / `tenant_id = ? OR code = ?`
+//     ⇒ 跨租户读/改/删旁路。包成一组后恒为 `tenant AND (user-group)`；
+//     SQL 内部优先级 (Conds) OR (OrConds) 与既有全局 Or 语义一致。
 func applySpec(db *gorm.DB, spec crud.QuerySpec, opts applyOptions) *gorm.DB {
-	// #234：ILIKE 方言分派——crud.Query 是存储后端无关的构建器，ILIKE 在
-	// 白名单里按中性片段渲染；PostgreSQL/SQLite 原生支持，MySQL 没有
-	// ILIKE（裸拼直接语法错）。此处是唯一知道方言的消费点：MySQL 下改写为
-	// LOWER(field) LIKE LOWER(?)（语义等价的大小写不敏感匹配，占位符参数
-	// 原样保留）。SQLite/PG 及未知方言原样透传。
 	mysql := db != nil && db.Dialector != nil && db.Name() == "mysql"
-	applyConds := func(conds []crud.Condition, or bool) {
-		for _, c := range conds {
-			q := c.Query
-			if mysql {
-				q = rewriteILikeMySQL(q)
-			}
-			if or {
-				db = db.Or(q, c.Args...)
-			} else {
-				db = db.Where(q, c.Args...)
-			}
-		}
+	if cond, args, ok := buildUserConditions(spec, mysql); ok {
+		db = db.Where(cond, args...)
 	}
-	applyConds(spec.Conds, false)
-	applyConds(spec.OrConds, true)
 
 	// 应用预加载
 	for _, p := range spec.Preloads {
@@ -141,6 +136,33 @@ func applySpec(db *gorm.DB, spec crud.QuerySpec, opts applyOptions) *gorm.DB {
 	}
 
 	return db
+}
+
+// buildUserConditions 把 spec.Conds（AND 链）与 spec.OrConds（OR 链）按原顺序
+// 拼成一个带括号的条件组，占位符参数按同序收集（#426）。无任何用户条件时
+// 返回 ok=false（不向 WHERE 追加表达式）。
+func buildUserConditions(spec crud.QuerySpec, mysql bool) (string, []any, bool) {
+	var b strings.Builder
+	var args []any
+	appendList := func(conds []crud.Condition, sep string) {
+		for _, c := range conds {
+			q := c.Query
+			if mysql {
+				q = rewriteILikeMySQL(q)
+			}
+			if b.Len() > 0 {
+				b.WriteString(sep)
+			}
+			b.WriteString(q)
+			args = append(args, c.Args...)
+		}
+	}
+	appendList(spec.Conds, " AND ")
+	appendList(spec.OrConds, " OR ")
+	if b.Len() == 0 {
+		return "", nil, false
+	}
+	return "(" + b.String() + ")", args, true
 }
 
 // applyPagingTiebreak 在分页语句未显式排序时注入 ORDER BY <主键> DESC 的

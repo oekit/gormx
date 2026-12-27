@@ -108,6 +108,50 @@ func lastTableSegment(name string) string {
 	return name
 }
 
+// groupedExpr 把一组既有 WHERE 表达式整体括成 `(...)`：内部按
+// clause.Where.Build 的同一语义渲染（保留 AND/OR 优先级与首条 Or 换位规则）。
+type groupedExpr struct {
+	inner clause.Expression
+}
+
+func (g groupedExpr) Build(builder clause.Builder) {
+	// builder.WriteByte 的 error 返回在 clause.Builder 上仅为接口签名，gorm
+	// 内置 clause 同样直接忽略；显式丢弃以满足 errcheck。
+	_ = builder.WriteByte('(')
+	g.inner.Build(builder)
+	_ = builder.WriteByte(')')
+}
+
+// prependScopedPredicates 把安全谓词（tenant_id = ?、deleted_at IS NULL）放到
+// WHERE 最前，并把既有用户条件整体包成一个括号组（#426）。
+//
+// 此前经 AddClause 追加在用户 exprs 之后：GORM 的 clause.Where 对多 exprs 平铺
+// 拼接，用户带任意 `.Or(...)` 时租户谓词被 OR 化——
+// `note = 'a' OR code = 99 AND tenant_id = 'acme'`（按优先级解析为
+// `(note='a') OR (code=99 AND tenant_id='acme')`，globex 行泄漏）甚至
+// `tenant_id = 'acme' OR code = 5`（仅一个 Or 时谓词被换位并入 OR 链，UPDATE/
+// DELETE 命中跨租户行）。包组后恒为
+// `tenant AND (user-conditions) AND deleted_at IS NULL`。
+func prependScopedPredicates(stmt *gorm.Statement, preds []clause.Expression) {
+	exprs := append([]clause.Expression(nil), preds...)
+	name := clause.Where{}.Name()
+	if cl, ok := stmt.Clauses[name]; ok {
+		if existing := cl.Expression; existing != nil {
+			if w, isWhere := existing.(clause.Where); isWhere {
+				if len(w.Exprs) > 0 {
+					exprs = append(exprs, groupedExpr{inner: w})
+				}
+			} else {
+				exprs = append(exprs, groupedExpr{inner: existing})
+			}
+		}
+		cl.Expression = clause.Where{Exprs: exprs}
+		stmt.Clauses[name] = cl
+		return
+	}
+	stmt.AddClause(clause.Where{Exprs: exprs})
+}
+
 // failNoTenant 把 ErrNoTenant 写入 tx（回调无返回通道；AddError 写后当前
 // 回调 return 即可终止本回调）。
 func failNoTenant(tx *gorm.DB) {
@@ -223,14 +267,13 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 			failNoTenant(tx)
 			return
 		}
-		tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{
+		preds := []clause.Expression{
 			clause.Eq{Column: clause.Column{Name: cfg.column}, Value: tenantID},
-		}})
-		if cfg.softDelete && sc.LookUpField("deleted_at") != nil && !DeletedIncluded(tx.Statement.Context) {
-			tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{
-				clause.Eq{Column: clause.Column{Name: "deleted_at"}, Value: nil},
-			}})
 		}
+		if cfg.softDelete && sc.LookUpField("deleted_at") != nil && !DeletedIncluded(tx.Statement.Context) {
+			preds = append(preds, clause.Eq{Column: clause.Column{Name: "deleted_at"}, Value: nil})
+		}
+		prependScopedPredicates(tx.Statement, preds)
 	}
 
 	setTenant := func(tx *gorm.DB) {

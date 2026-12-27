@@ -46,7 +46,12 @@ type SingletonRepo[T Model] struct {
 // 「线上空表首次 Get/GetOrCreate」才以 nil func deref panic 爆出——数据
 // 依赖的延迟故障，出事点与根因点距离最远、排查成本最高。构造期响亮拒绝
 // 后，Save/Get/GetOrCreate 不再各自校验（单一校验点）。
+// nil db 同属构造期编程错误，直接 panic fail-loud（gormx#427）：与 #182 的
+// defaultVal 校验并列，避免首个 Get/Create 才以 nil 指针解引用延迟爆出。
 func NewSingletonRepo[T Model](db *gorm.DB, defaultVal func() T) *SingletonRepo[T] {
+	if db == nil {
+		panic("gormx: NewSingletonRepo requires a non-nil *gorm.DB (db is nil; gormx#427)")
+	}
 	if defaultVal == nil {
 		panic("gormx: NewSingletonRepo requires a non-nil defaultVal func (empty-table Get/GetOrCreate would lazy-panic, gormx#182)")
 	}

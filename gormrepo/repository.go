@@ -54,7 +54,15 @@ type GormRepository[T any, ID comparable] struct {
 // NewGormRepository 创建 GORM 仓储实例。
 // opts 省略时为纯 passthrough（单租户零负担）；多租户见 WithQueryDecorator /
 // WithScopeRequired。
+//
+// nil db 属构造期编程错误，直接 panic fail-loud（gormx#427，与同包
+// RunWithAdvisoryLock / RepairSequences / SavePatch / tenant.Register 的
+// nil 依赖 fail-fast 口径一致）：此前构造「成功」、首个数据依赖调用才 nil
+// 指针 panic，故障点与根因点距离最远。
 func NewGormRepository[T any, ID comparable](db *gorm.DB, opts ...RepositoryOption[T]) *GormRepository[T, ID] {
+	if db == nil {
+		panic("gormrepo: NewGormRepository requires a non-nil *gorm.DB (db is nil; gormx#427)")
+	}
 	cfg := gormRepoConfig[T]{}
 	for _, o := range opts {
 		o(&cfg)
