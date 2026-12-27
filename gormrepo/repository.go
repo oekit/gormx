@@ -11,7 +11,8 @@
 //	repo := gormrepo.NewGormRepository[Project, int64](db)
 //	svc := crud.NewBaseService[Project, int64, CreateReq, UpdateReq](repo)
 //
-// 多租户/行级隔离可挂查询装饰器（scope 自动注入，含按 ID 路径）：
+// 多租户/行级隔离可挂查询装饰器（scope 自动注入，含按 ID 路径；例中
+// identity.UID(ctx) 是读者自己的租户身份提取函数占位，非本包 API）：
 //
 //	repo := gormrepo.NewGormRepository[Project, int64](db,
 //	    gormrepo.WithQueryDecorator[Project](func(ctx context.Context) func(*gorm.DB) *gorm.DB {

@@ -188,7 +188,7 @@ svc := crud.NewBaseService[Project, int64, CreateReq, UpdateReq](repo,
   只用 MySQL/CRUD/事务的消费方**不再被迫带上 glebarez 及其驱动注册副作用**，
   也不再付它的构建成本（此前实测冷构建 +5s，`modernc.org/libc` 体量大）。
 - **想要纯 Go SQLite**：显式 import `github.com/oekit/gormx/sqlitedrv`，
-  用 `sqlitedrv.Open(dsn, opts...)`（迁移别名 `sqlitedrv.OpenPureGoSQLite` 同签名）；
+  用 `sqlitedrv.Open(dsn, opts...)`（旧名 `sqlitedrv.OpenPureGoSQLite` v0.12.0 起已删除）；
   已有 `*sql.DB` 时用 `sqlite.Dialector{Conn: db}`。
   ⚠️ breaking：`gormx.OpenPureGoSQLite`（根包入口）v0.8.0 起不复存在。
 - **只用 gormx 不会引入 cgo**：生产代码**不依赖任何 CGO 驱动**——
