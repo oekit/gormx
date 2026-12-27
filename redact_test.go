@@ -8,6 +8,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
@@ -45,6 +46,70 @@ func TestRedactor_Assignments(t *testing.T) {
 	for _, c := range cases {
 		if got := r.redact(c.in); got != c.want {
 			t.Errorf("%s:\n got %s\nwant %s", c.name, got, c.want)
+		}
+	}
+}
+
+// TestRedactor_AssignmentFunctionCallValues #431 回归：赋值值以「标识符 + (」
+// 开头（gorm.Expr("CONCAT(?, ?)", …) 等函数调用）时，括号配对到值的真实结束
+// 位置整体替换；旧实现裸值分支只掩到第一个顶层逗号，第二个及以后参数明文
+// 落日志。配平失败按失败闭合把该值起的剩余语句整段 ***。
+func TestRedactor_AssignmentFunctionCallValues(t *testing.T) {
+	r := newRedactor([]string{"password"})
+	cases := []struct{ name, in, want string }{
+		{
+			"SET 函数调用值（#431 复现 D）",
+			"UPDATE `users` SET `password`=CONCAT(\"secret-one\", \"secret-two\") WHERE id = 1",
+			"UPDATE `users` SET `password`=*** WHERE id = 1",
+		},
+		{
+			"SET COALESCE 函数调用值（#431 复现 E）",
+			"UPDATE `users` SET `password`=COALESCE(\"secret-one\", \"fallback-secret\") WHERE id = 1",
+			"UPDATE `users` SET `password`=*** WHERE id = 1",
+		},
+		{
+			"WHERE 比较函数调用值（#431 复现 F）",
+			"SELECT count(*) FROM `users` WHERE password = COALESCE(\"where-secret\", \"fallback\")",
+			"SELECT count(*) FROM `users` WHERE password = ***",
+		},
+		{
+			"嵌套函数与引号内逗号/括号",
+			"UPDATE t SET password = COALESCE(CONCAT('a,b', 'c)d'), 'e') WHERE id = 1",
+			"UPDATE t SET password = *** WHERE id = 1",
+		},
+		{
+			"函数名与括号间空白",
+			"UPDATE t SET password = CONCAT ('a', 'b') WHERE id = 1",
+			"UPDATE t SET password = *** WHERE id = 1",
+		},
+		{
+			"单引号函数调用（回归钉子）",
+			"UPDATE t SET password=CONCAT('a','b') WHERE id = 1",
+			"UPDATE t SET password=*** WHERE id = 1",
+		},
+		{
+			"括号配不平失败闭合（不残留尾巴）",
+			"UPDATE t SET password = CONCAT('a', 'b' WHERE id = 1",
+			"UPDATE t SET password = ***",
+		},
+		{
+			"括号子表达式值",
+			"UPDATE t SET password = ('a' || 'b') WHERE id = 1",
+			"UPDATE t SET password = *** WHERE id = 1",
+		},
+	}
+	for _, c := range cases {
+		if got := r.redact(c.in); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", c.name, got, c.want)
+		}
+	}
+	// 回归钉子：第二个及以后参数的字面值不得出现在输出中
+	for _, sql := range []string{
+		"UPDATE t SET password=CONCAT('a','b-secret') WHERE id = 1",
+		"SELECT * FROM t WHERE password = COALESCE('a','b-secret')",
+	} {
+		if got := r.redact(sql); strings.Contains(got, "b-secret") {
+			t.Errorf("第二个参数明文泄漏: redact(%q) = %q", sql, got)
 		}
 	}
 }
@@ -254,6 +319,45 @@ func TestOpen_WithLoggerRedactionQuotedValue(t *testing.T) {
 	out := buf.String()
 	if strings.Contains(out, "secret") || strings.Contains(out, `it's`) {
 		t.Errorf("含引号敏感值泄漏进日志: %q", out)
+	}
+	if !strings.Contains(out, "***") {
+		t.Errorf("脱敏占位应出现在日志: %q", out)
+	}
+}
+
+// TestOpen_WithLoggerRedactionFunctionCallExpr #431 端到端回归：gorm.Expr
+// 写敏感列（UPDATE 值是 COALESCE(?, ?) 函数调用）时，Trace 日志里整个函数
+// 调用值被脱敏，第二个及以后参数不落日志。
+func TestOpen_WithLoggerRedactionFunctionCallExpr(t *testing.T) {
+	buf := captureStdLog(t)
+	db, err := Open(
+		sqlite.Open("file:"+uuid.New().String()+"?mode=memory&cache=shared"),
+		WithLogger(NewDefaultLogger(WithRedactColumns("password")).LogMode(logger.Info)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	if err := db.Exec("CREATE TABLE users (id INTEGER PRIMARY KEY, password TEXT)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO users (id, password) VALUES (1, 'init')").Error; err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+
+	if err := db.Table("users").Where("id = ?", 1).
+		Update("password", gorm.Expr("COALESCE(?, ?)", "secret-one", "secret-two")).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	out := buf.String()
+	for _, secret := range []string{"secret-one", "secret-two"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("gorm.Expr 参数 %q 泄漏进日志: %q", secret, out)
+		}
 	}
 	if !strings.Contains(out, "***") {
 		t.Errorf("脱敏占位应出现在日志: %q", out)

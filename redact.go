@@ -16,16 +16,17 @@ import (
 // GORM 的 Trace 拿到的是 Explain 后的完整语句字符串（值已内联），列级脱敏
 // 只能在字符串面上做。覆盖三类泄漏面：
 //
-//   - 赋值形态：SET `password` = 'x' / WHERE token = 'y'（UPDATE/SELECT/WHERE）；
+//   - 赋值形态：SET `password` = 'x' / WHERE token = 'y'（UPDATE/SELECT/WHERE；
+//     值可为引号串、裸值或函数调用/括号表达式，后者按括号配对整体脱敏，#431）；
 //   - INSERT 元组：INSERT INTO t (a, password) VALUES (1, 'x')（含多行元组），
 //     按列位置对应替换；
 //   - 引号内的逗号/括号正确处理（值本身含分隔符不误切）：SQL 引号逃逸按
 //     双写（同一引号字符连写两次）与反斜杠转义（\' / \"，MySQL 方言）识别，
 //     值本身含引号不再把闭引号误当开引号（#138）。
 //
-// 失败闭合（#138）：元组的括号配对无法解析时（语句截断、引号逃逸方言
-// 不可判定），存在敏感列的语句不原文放行剩余部分——整段替换为 ***，
-// 宁可语句结构受损也不泄漏敏感值。
+// 失败闭合（#138/#431）：元组或赋值函数调用值的括号配对无法解析时（语句
+// 截断、引号逃逸方言不可判定），存在敏感列的语句不原文放行剩余部分——
+// 整段替换为 ***，宁可语句结构受损也不泄漏敏感值。
 //
 // 未覆盖（文档明示）：SELECT 列表投影（SELECT password FROM ...——值在结果
 // 集不在语句里）。替换只发生在「列名命中 + 值边界明确」的位置；边界无法
@@ -70,7 +71,9 @@ func newRedactor(cols []string) *redactor {
 	// 赋值形态：可选引号（`col` / "col" / [col]）+ = + 值
 	// （引号串——含 '' 双写与 \' 反斜杠逃逸（#138），或到 , ) 空白为止的裸值）。
 	// 保留左侧（列名与等号）便于排障。引号分支配不平（截断/方言不可判定）
-	// 时落到裸值分支，到 , ) 空白为止整段替换——失败闭合不残留尾巴。
+	// 时落到裸值分支，到 , ) 空白为止整段替换——不残留尾巴。函数调用/括号
+	// 表达式的值结束位置由 assignmentExprEnd 走 sqltext.MatchParen 配对求
+	// （#431，与 INSERT 路径同源），配不平由失败闭合兜底。
 	alt := strings.Join(names, "|")
 	re, err := regexp.Compile(`(?i)((?:` + "`" + `|"|\[)?(?:` + alt + `)(?:` + "`" + `|"|\])?\s*=\s*)('(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|[^,)\s]+)`)
 	if err != nil {
@@ -106,9 +109,77 @@ func (r *redactor) redact(sql string) string {
 	return sql
 }
 
+// assignFuncRe 判定赋值值是否以「标识符 + (」开头（函数调用形态，如
+// CONCAT(?, ?)、AES_ENCRYPT(data, key)）。RE2 无法表达括号配对，#431
+// 起值的结束位置交给 sqltext.MatchParen 求（与 INSERT 路径同源）。
+var assignFuncRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$.]*\s*\(`)
+
 // redactAssignments 替换赋值/比较形态的敏感列值（SET/WHERE）。
+//
+// #431：赋值值可能是函数调用（gorm.Expr("CONCAT(?, ?)", …) 等），旧的
+// 单次正则裸值分支 [^,)\s]+ 只掩到第一个顶层逗号，第二个及以后参数明文
+// 落日志。现与 INSERT 路径对齐：值以「标识符 + (」或括号子表达式（'('）
+// 开头时，用 sqltext.MatchParen 找到配对闭括号后一位整体替换（紧邻的
+// 尾随运算符/字面量一并吞掉，如 CONCAT('a','b')||'c'）；配平失败则按
+// 失败闭合口径把该值起的剩余语句整段替换为 ***（不残留尾巴）。
 func (r *redactor) redactAssignments(sql string) string {
-	return r.assignment.ReplaceAllString(sql, "${1}***")
+	var out strings.Builder
+	pos := 0
+	for pos < len(sql) {
+		loc := r.assignment.FindStringSubmatchIndex(sql[pos:])
+		if loc == nil {
+			out.WriteString(sql[pos:])
+			break
+		}
+		valStart := pos + loc[3] // 组 1（列名与等号）末尾 = 值起点
+		out.WriteString(sql[pos:valStart])
+		if end, isExpr := assignmentExprEnd(sql, valStart); isExpr {
+			if end < 0 {
+				// 失败闭合：括号配不平，值起剩余语句整段 ***，不残留尾巴。
+				out.WriteString("***")
+				return out.String()
+			}
+			out.WriteString("***")
+			pos = end
+			continue
+		}
+		out.WriteString("***")
+		pos += loc[5] // 组 2（引号串/裸值）末尾
+	}
+	return out.String()
+}
+
+// assignmentExprEnd 判定从 valStart 起的赋值值是否为括号形态表达式（函数
+// 调用 或 '(' 子表达式）：是则返回值的结束下标（配对失败返回 -1，调用方
+// 按失败闭合处置）；不是括号形态返回 (0, false)，由正则的引号/裸值分支
+// 决定结束位置。
+func assignmentExprEnd(sql string, valStart int) (int, bool) {
+	if valStart >= len(sql) {
+		return 0, false
+	}
+	open := -1
+	switch sql[valStart] {
+	case '(':
+		open = valStart
+	default:
+		if m := assignFuncRe.FindStringIndex(sql[valStart:]); m != nil {
+			open = valStart + m[1] - 1 // 正则以 '(' 结尾
+		}
+	}
+	if open < 0 {
+		return 0, false
+	}
+	end := sqltext.MatchParen(sql, open)
+	if end < 0 {
+		return -1, true
+	}
+	// 吞掉紧邻的尾随运算符/字面量（如 CONCAT('a','b')||'c'），遇到顶层
+	// 分隔符（逗号/闭括号/空白）为止——边界无法再细分时按失败闭合方向
+	// 整体掩掉，宁可多掩不漏。
+	for end < len(sql) && !isSQLSpace(sql[end]) && sql[end] != ',' && sql[end] != ')' {
+		end++
+	}
+	return end, true
 }
 
 // redactInserts 替换 INSERT 元组中敏感列位置的值（含多行元组）。
