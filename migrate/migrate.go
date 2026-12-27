@@ -737,6 +737,9 @@ func SplitStatements(content string, opts ...SplitOption) ([]string, error) {
 			if !closed {
 				return nil, bizerrors.Newf("未闭合的块注释 /*(第 %d 列附近)——脚本不完整,拒绝执行", i)
 			}
+			// 剥离块注释不得把两侧词元粘连（`SELECT/*c*/1` → `SELECT1`）：
+			// 补一个空白保住词元边界（行注释保留其后的换行，天然有分隔）。
+			code.WriteRune(' ')
 		case c == '\'' || c == '"' || c == '`':
 			// 引号内原样保留
 			quote := c
