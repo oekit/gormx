@@ -20,7 +20,7 @@ func TestJSONTypes_ScanEmptyTextFailsLoud(t *testing.T) {
 	}
 
 	// NULL（nil）仍按文档读回 nil 零值，不受本次收紧影响。
-	var s JSONSlice[string] = JSONSlice[string]{"old"}
+	s := JSONSlice[string]{"old"}
 	if err := s.Scan(nil); err != nil {
 		t.Fatalf("JSONSlice.Scan(nil) 应成功并置 nil，got %v", err)
 	}
