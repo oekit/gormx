@@ -277,11 +277,16 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 			failNoTenant(tx)
 			return
 		}
+		// #452：谓词列名带表限定（schema 表名，tenantScopeSchema 已解析出
+		// 来的 sc.Table）——裸列名 `tenant_id` 在主查询 JOIN 另一张同带
+		// 租户列的表时撞名，SQL 直接报 ambiguous column name（行为还随关联
+		// 表有没有租户列漂移）。软删除谓词 deleted_at 同形态同风险，一并限定。
+		// 显式别名/存疑形态在 tenantScopeSchema 已按不一致 fail-closed，不受影响。
 		preds := []clause.Expression{
-			clause.Eq{Column: clause.Column{Name: cfg.column}, Value: tenantID},
+			clause.Eq{Column: clause.Column{Name: cfg.column, Table: sc.Table}, Value: tenantID},
 		}
 		if cfg.softDelete && sc.LookUpField("deleted_at") != nil && !DeletedIncluded(tx.Statement.Context) {
-			preds = append(preds, clause.Eq{Column: clause.Column{Name: "deleted_at"}, Value: nil})
+			preds = append(preds, clause.Eq{Column: clause.Column{Name: "deleted_at", Table: sc.Table}, Value: nil})
 		}
 		prependScopedPredicates(tx.Statement, preds)
 	}
