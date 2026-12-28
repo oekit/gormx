@@ -180,12 +180,12 @@ func (r *GormRepository[T, ID]) GetByID(ctx context.Context, id ID) (*T, error) 
 
 // GetOne 根据查询条件获取单条记录。
 func (r *GormRepository[T, ID]) GetOne(ctx context.Context, q *crud.Query) (*T, error) {
-	db, err := r.scopedDB(ctx)
+	db, scope, err := r.scopedDBWithScope(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if q != nil {
-		db = ApplyQuery(db, q)
+		db = applyQueryWithScope(db, q, scope)
 	}
 	var entity T
 	if err := db.First(&entity).Error; err != nil {
@@ -230,27 +230,28 @@ func (r *GormRepository[T, ID]) List(ctx context.Context, q *crud.Query) ([]T, i
 			return nil, 0, err
 		}
 	} else {
-		countDB, err := r.scopedDB(ctx)
+		countDB, countScope, err := r.scopedDBWithScope(ctx)
 		if err != nil {
 			return nil, 0, err
 		}
 		if q != nil {
-			countDB = countStatement(countDB, q, false)
+			countDB = countStatement(countDB, q, false, countScope)
 		}
 		if err := countDB.Model(new(T)).Count(&total).Error; err != nil {
 			return nil, 0, err
 		}
 	}
 
-	listDB, err := r.scopedDB(ctx)
+	listDB, listScope, err := r.scopedDBWithScope(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
 	if q != nil {
 		// 绑定模型供 applySpec 解析主键、注入分页 tiebreaker（#269）：
 		// 未显式排序的分页查询此前在页边界无全序保证（跨页重复/丢失）。
+		// #450：Preload 关联查询同套 listScope（applyQueryWithScope）。
 		listDB = listDB.Model(new(T))
-		listDB = ApplyQuery(listDB, q)
+		listDB = applyQueryWithScope(listDB, q, listScope)
 	}
 	var list []T
 	if err := listDB.Find(&list).Error; err != nil {
@@ -368,7 +369,7 @@ func anyIDs[ID comparable](ids []ID) []any {
 // Exists 检查记录是否存在。
 // 分页条件不参与判断（存在性语义与页码无关）。
 func (r *GormRepository[T, ID]) Exists(ctx context.Context, q *crud.Query) (bool, error) {
-	db, err := r.scopedDB(ctx)
+	db, scope, err := r.scopedDBWithScope(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -376,7 +377,7 @@ func (r *GormRepository[T, ID]) Exists(ctx context.Context, q *crud.Query) (bool
 	if q != nil {
 		// countStatement 剔除排序与 FOR UPDATE:聚合语句带锁子句在
 		// PostgreSQL 直接报错、SQLite 语法错误,MySQL 无意义锁行
-		db = countStatement(db, q, false)
+		db = countStatement(db, q, false, scope)
 	}
 	if err := db.Model(new(T)).Count(&count).Error; err != nil {
 		return false, err
@@ -391,14 +392,14 @@ func (r *GormRepository[T, ID]) Count(ctx context.Context, q *crud.Query) (int64
 	if q != nil && q.Spec().GroupBy != "" {
 		return r.countGrouped(ctx, q)
 	}
-	db, err := r.scopedDB(ctx)
+	db, scope, err := r.scopedDBWithScope(ctx)
 	if err != nil {
 		return 0, err
 	}
 	var count int64
 	if q != nil {
 		// 同 Exists:计数语句不带排序/悲观锁/GroupBy(见 countStatement 注释)
-		db = countStatement(db, q, false)
+		db = countStatement(db, q, false, scope)
 	}
 	if err := db.Model(new(T)).Count(&count).Error; err != nil {
 		return 0, err
@@ -416,11 +417,11 @@ func (r *GormRepository[T, ID]) Count(ctx context.Context, q *crud.Query) (int64
 //     行级 scope 二次注入到派生表外层（引用原表列/重复谓词，PG/MySQL 报错或
 //     语义漂移）。子查询已带 scope，分组结果已受限，外层只需计数。
 func (r *GormRepository[T, ID]) groupedCountDBs(ctx context.Context, q *crud.Query) (sub, outer *gorm.DB, err error) {
-	subBase, err := r.scopedDB(ctx)
+	subBase, scope, err := r.scopedDBWithScope(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	sub = countStatement(subBase.Model(new(T)), q, true).Select("1")
+	sub = countStatement(subBase.Model(new(T)), q, true, scope).Select("1")
 	outer = r.db.WithContext(ctx).Table("(?) AS grouped_count", sub)
 	return sub, outer, nil
 }
