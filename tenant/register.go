@@ -239,6 +239,12 @@ func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error 
 // 结构体、批量 slice 与 map 形态，#412；ctx 无租户同样 ErrNoTenant，除非
 // WithoutScope）。软删除谓词（deleted_at IS NULL）随软删除开关一并注入。
 //
+// upsert 更新面（#448）：Save 的「UPDATE 0 行后回退 Create」与显式
+// OnConflict{UpdateAll/DoUpdates}.Create 会改写已存在行——冲突行属他租户时
+// 由 ON CONFLICT 的 DO UPDATE WHERE 注入的租户谓词拦下（0 行、不改写）；
+// DoNothing 不改写既有行不受影响；MySQL 方言（ON DUPLICATE KEY UPDATE 无
+// WHERE）直接以 ErrUpsertUnsupported fail-closed（WithoutScope 放行）。
+//
 // 子查询面（#451）：当 *gorm.DB 作为占位实参传入外层查询（Where("id IN (?)",
 // sub)）时，gorm 用全新 Statement 现场执行内层链且不回传其错误——子链
 // 必须自带租户上下文（db.WithContext(ctx) 或 [Subquery] 构造），否则内层
@@ -359,6 +365,13 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		default:
 			failNoTenant(tx)
 		}
+		if tx.Error != nil {
+			return
+		}
+		// #448：Create 的 ON CONFLICT 更新面（Save 回退 upsert、显式
+		// OnConflict{UpdateAll/DoUpdates}）不过 update 回调的 scope——在这里
+		// 补租户谓词（MySQL 方言 fail-closed）。
+		guardTenantUpsert(tx, cfg.column, tenantID)
 	}
 
 	var removals []func() error

@@ -23,6 +23,12 @@
 //   - Create 回填：tenant_id 零值时从 ctx 归一值回填，显式写入优先（显式
 //     写入同样要求 ctx 有租户，否则须 WithoutScope）；单结构体、批量
 //     slice（Create(&[]T{...})）与 map（Model(&T{}).Create(map)）同口径；
+//   - Upsert 更新面（#448）：Create 带 ON CONFLICT 更新（Save 的「UPDATE
+//     0 行后回退 Create」、OnConflict{UpdateAll} 或 DoUpdates 非空）时，把
+//     租户谓词写进 DO UPDATE 的 WHERE——冲突行属他租户则 0 行、不改写
+//     （与 Model+Updates 同语义），本租户行 upsert 照常；DoNothing 不改写
+//     既有行、不受影响；MySQL 方言（ON DUPLICATE KEY UPDATE 无行级 WHERE）
+//     直接以 ErrUpsertUnsupported fail-closed（WithoutScope 放行）；
 //   - 注册 fail-loud：回调重名/失败即返回 error——回调缺失 = 租户隔离
 //     静默失效，必须拒绝半注册状态启动；注册中途失败会摘除已注册回调并
 //     撤销登记，不留半注册状态；
