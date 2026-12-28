@@ -8,7 +8,9 @@
 //	rule := scoper.NewRule[Task]("uid", func(t Task) int64 { return t.UID },
 //	    scoper.WithBuiltinRows("is_builtin", true, func(t Task) bool { return t.Builtin }))
 //
-//	// SQL 面：与既有仓储形态共存（Scopes 非侵入）
+//	// SQL 面：与既有仓储形态共存——Scope 把可见性谓词放 WHERE 首位、并把
+//	// 既有用户条件（含 .Or(...)）整体括成一个括号组以 AND 组合（#449），
+//	// 与用户侧 Where/Or 以任意顺序组合都不会把谓词 OR 化
 //	db.Scopes(rule.Scope(scoper.Subject{UID: uid, Admin: isAdmin})).Find(&items)
 //
 //	// 内存面：同一份规则求值（服务层 CheckScope 的单源替身）
@@ -111,24 +113,85 @@ func (r *Rule[T]) valid() bool {
 //   - 规则缺失：注入恒假 1=0（fail-closed，绝不无过滤放行）；
 //   - 其余：WHERE owner = uid（配置了内置行时为 owner = uid OR col = val）。
 //
+// 谓词位置纪律（#449）：Scope 既可直接调用，也可以经 db.Scopes 延迟挂接
+// （Execute 期才执行，届时调用方的 Where/Or 已在 WHERE 表达式列表里）。
+// 无论哪种挂接方式，谓词都放 WHERE 首位，且既有用户条件整体括成一个括号组
+// 以 AND 组合——恒为 pred AND (user-conditions)。此前直接 db.Where 追加
+// 在尾部会被用户 .Or(...) / 既有 OR 表达式 OR 化（只保护最后一个 OR 臂、
+// 或把 fail-closed 的 1=0 短路），行级可见性静默失效。
+//
 // 返回的 scope 无共享可变状态，可复用、可并发。
 func (r *Rule[T]) Scope(sub Subject) func(db *gorm.DB) *gorm.DB {
 	return func(db *gorm.DB) *gorm.DB {
 		if sub.Admin {
 			return db
 		}
-		if !r.valid() {
-			return db.Where(gclause.Expr{SQL: "1=0"})
-		}
-		ownerEq := gclause.Eq{Column: gclause.Column{Name: r.ownerColumn}, Value: sub.UID}
-		if r.builtin != nil {
-			return db.Where(gclause.Or(
-				ownerEq,
+		var pred gclause.Expression
+		switch {
+		case !r.valid():
+			pred = gclause.Expr{SQL: "1=0"}
+		case r.builtin != nil:
+			pred = gclause.Or(
+				gclause.Eq{Column: gclause.Column{Name: r.ownerColumn}, Value: sub.UID},
 				gclause.Eq{Column: gclause.Column{Name: r.builtin.column}, Value: r.builtin.value},
-			))
+			)
+		default:
+			pred = gclause.Eq{Column: gclause.Column{Name: r.ownerColumn}, Value: sub.UID}
 		}
-		return db.Where(ownerEq)
+		return prependScopePredicate(db, pred)
 	}
+}
+
+// groupedWhereExpr 把既有 WHERE 表达式整体括成 (...)：内部按
+// clause.Where.Build 的同一语义渲染（保留 AND/OR 优先级与首条 Or 换位规则）。
+// 与 tenant 包 #426 的 groupedExpr 同形。
+type groupedWhereExpr struct {
+	inner gclause.Expression
+}
+
+func (g groupedWhereExpr) Build(builder gclause.Builder) {
+	// builder.WriteByte 的 error 返回在 clause.Builder 上仅为接口签名（实际不会
+	// 失败）；仍显式判错以满足 errcheck。
+	if err := builder.WriteByte('('); err != nil {
+		return
+	}
+	g.inner.Build(builder)
+	if err := builder.WriteByte(')'); err != nil {
+		return
+	}
+}
+
+// prependScopePredicate 把可见性谓词放 WHERE 最前，并把既有用户条件整体包成
+// 一个括号组（#449，与 tenant/register.go #426 的 prependScopedPredicates 同
+// 构）：恒为 pred AND (user-conditions)。
+//
+// 直接追加在尾部（旧实现）会被 gorm clause.Where 的 buildExprs 按首条
+// OrConditions 换位/平铺拼接，导致 a OR b AND uid=5（只保护最后一个 OR 臂）
+// 甚至 uid=5 OR a（谓词并入 OR 链）、mine OR shared AND 1=0（fail-closed
+// 被 Or 短路）。括组把用户条件（含 Or、含 1=0 所在组）整体变成一个 AND 项。
+func prependScopePredicate(db *gorm.DB, pred gclause.Expression) *gorm.DB {
+	if db == nil || db.Statement == nil {
+		return db
+	}
+	stmt := db.Statement
+	exprs := []gclause.Expression{pred}
+	name := gclause.Where{}.Name()
+	if cl, ok := stmt.Clauses[name]; ok {
+		if existing := cl.Expression; existing != nil {
+			if w, isWhere := existing.(gclause.Where); isWhere {
+				if len(w.Exprs) > 0 {
+					exprs = append(exprs, groupedWhereExpr{inner: w})
+				}
+			} else {
+				exprs = append(exprs, groupedWhereExpr{inner: existing})
+			}
+		}
+		cl.Expression = gclause.Where{Exprs: exprs}
+		stmt.Clauses[name] = cl
+		return db
+	}
+	stmt.AddClause(gclause.Where{Exprs: exprs})
+	return db
 }
 
 // Allows 是内存面判定：与 Scope 完全同一规则求值。
