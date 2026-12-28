@@ -1,5 +1,11 @@
 
 
+## [v0.23.0] — 2026-12-28
+
+- tenant：Save/OnConflict upsert 注入租户谓词（MySQL fail-closed ErrUpsertUnsupported）（#448）；子查询构建链 tenant.Subquery 强制租户上下文（#451）；注入谓词带表限定修 JOIN ambiguous column（#452）；scoper：Rule.Scope 谓词置首并括组用户条件防 Or 化（#449）；gormrepo：WithQueryDecorator 的 scope 覆盖 Preload 关联查询（#450）
+
+关联问题单：gormx#448、gormx#449、gormx#450、gormx#451、gormx#452。
+
 ## [v0.22.6] — 2026-12-28
 
 - fix: SplitStatements 剥离块注释补空白防词元粘连；JSONSlice/JSONMap.Scan 空文本显式报错（#440 #442）
