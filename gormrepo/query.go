@@ -30,6 +30,12 @@ func ApplyQuery(db *gorm.DB, q *crud.Query) *gorm.DB {
 	return applySpec(db, q.Spec(), applyOptions{withPaging: true})
 }
 
+// applyQueryWithScope 同 ApplyQuery，另把仓储查询装饰器的 scope 套到
+// Preload 关联查询上（#450，仓储内部用；ApplyQuery 是包级函数没有 decorator）。
+func applyQueryWithScope(db *gorm.DB, q *crud.Query, scope func(*gorm.DB) *gorm.DB) *gorm.DB {
+	return applySpec(db, q.Spec(), applyOptions{withPaging: true, preloadScope: scope})
+}
+
 // applyOptions 控制语句形态的内部选项。
 type applyOptions struct {
 	// withPaging 是否应用 Offset/Limit。
@@ -38,6 +44,10 @@ type applyOptions struct {
 	forCount bool
 	// keepGroup 配合 forCount 使用：保留 GroupBy（供子查询对分组结果计数）。
 	keepGroup bool
+	// preloadScope 套到 Preload 关联查询上的行级 scope（#450）：gorm 的
+	// Preload 回调另起独立 Statement 执行关联查询、不经过 scopedDB；nil 表示
+	// 无（缺省/passthrough）。
+	preloadScope func(*gorm.DB) *gorm.DB
 }
 
 // countStatement 构建计数用语句：
@@ -47,8 +57,8 @@ type applyOptions struct {
 //   - keepGroup=true 时保留 GroupBy（子查询计数形态）；
 //     keepGroup=false 时剔除 GroupBy（GroupBy 会让 COUNT(*) 按组聚合，
 //     GORM 只读第一行 → total 变成第一组的行数）
-func countStatement(db *gorm.DB, q *crud.Query, keepGroup bool) *gorm.DB {
-	return applySpec(db, q.Spec(), applyOptions{forCount: true, keepGroup: keepGroup})
+func countStatement(db *gorm.DB, q *crud.Query, keepGroup bool, preloadScope func(*gorm.DB) *gorm.DB) *gorm.DB {
+	return applySpec(db, q.Spec(), applyOptions{forCount: true, keepGroup: keepGroup, preloadScope: preloadScope})
 }
 
 // ilikeMySQLPattern 匹配单个 ILIKE 叶子谓词 `<field> ILIKE ?`（field 为
@@ -87,8 +97,46 @@ func applySpec(db *gorm.DB, spec crud.QuerySpec, opts applyOptions) *gorm.DB {
 	}
 
 	// 应用预加载
-	for _, p := range spec.Preloads {
-		db = db.Preload(p.Assoc, p.Args...)
+	//
+	// #450：仓储的查询装饰器只作用于主语句；gorm 的 Preload 回调用独立
+	// Statement 执行关联查询，不经过 scopedDB，关联行没有行级过滤（调用方
+	// 数据里的外键指向他租户行即可经任何带 Preload 的列表页读出整行数据）。
+	// preloadScope 非空时把同一 scope 组合进关联查询（gorm 的 preload 对
+	// func(*gorm.DB)*gorm.DB 形态的 cond 逐个套用，调用方原始 conds 原样跟
+	// 在后面，组合而非覆盖）；点分嵌套路径的每一层前缀同样套 scope（中间层
+	// 已声明条件则合并），同一 assoc 只调一次 Preload（gorm 对重复 key 报错）。
+	if opts.preloadScope == nil {
+		for _, p := range spec.Preloads {
+			db = db.Preload(p.Assoc, p.Args...)
+		}
+	} else {
+		type preloadSpec struct {
+			assoc string
+			args  []any
+		}
+		items := make([]preloadSpec, 0, len(spec.Preloads))
+		idx := make(map[string]int, len(spec.Preloads))
+		add := func(assoc string, args ...any) {
+			if i, ok := idx[assoc]; ok {
+				items[i].args = append(items[i].args, args...)
+				return
+			}
+			idx[assoc] = len(items)
+			items = append(items, preloadSpec{assoc: assoc, args: append([]any(nil), args...)})
+		}
+		for _, p := range spec.Preloads {
+			parts := strings.Split(p.Assoc, ".")
+			for i := 1; i < len(parts); i++ {
+				add(strings.Join(parts[:i], "."), opts.preloadScope)
+			}
+			leafArgs := make([]any, 0, len(p.Args)+1)
+			leafArgs = append(leafArgs, opts.preloadScope)
+			leafArgs = append(leafArgs, p.Args...)
+			add(p.Assoc, leafArgs...)
+		}
+		for _, it := range items {
+			db = db.Preload(it.assoc, it.args...)
+		}
 	}
 
 	// 应用字段选择
