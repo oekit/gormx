@@ -31,6 +31,13 @@
 //     数据），ErrNoTenant 留在链上 db.Error；Rows() 返回 (nil, ErrNoTenant)；
 //   - Raw/Exec 裸 SQL 不经过回调：裸 SQL 站点的租户条件须手工拼（与
 //     scoper 相同的治理口径声明）。
+//   - 子查询链必须自带租户上下文（#451）：gorm 渲染 *gorm.DB 占位实参
+//     （如 Where("id IN (?)", sub)）时用全新 Statement 现场执行内层链，且
+//     不回传内层错误——直接从根 db 建的子链（db.Model(&T{}).Select("id")，
+//     ctx 无租户）内层 ErrNoTenant 会被吞掉，子查询退化为 IN ()、外层
+//     err=nil 返回 0 行（安全侧 fail-closed，但静默无信号）。正确形态：
+//     子链经 db.WithContext(ctx) 建（tenant.NewContext / WithoutScope 的
+//     ctx），或用 [Subquery] 统一注入（ctx 未声明租户时构造期 panic）。
 //
 // 生命周期: Experimental
 package tenant
