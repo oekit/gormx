@@ -239,6 +239,12 @@ func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error 
 // 结构体、批量 slice 与 map 形态，#412；ctx 无租户同样 ErrNoTenant，除非
 // WithoutScope）。软删除谓词（deleted_at IS NULL）随软删除开关一并注入。
 //
+// 子查询面（#451）：当 *gorm.DB 作为占位实参传入外层查询（Where("id IN (?)",
+// sub)）时，gorm 用全新 Statement 现场执行内层链且不回传其错误——子链
+// 必须自带租户上下文（db.WithContext(ctx) 或 [Subquery] 构造），否则内层
+// ErrNoTenant 被吞、子查询退化为 IN () 而外层 err=nil 静默 0 行（见
+// tenant 包文档的同一说明与 Subquery godoc）。
+//
 // Row() fail-closed 形态（#421）：Row 链以 ErrNoTenant 失败时 Row() 仍返回
 // 非 nil *sql.Row——其 .Scan 返回 sql.ErrNoRows（不 panic、不读任何数据），
 // ErrNoTenant 仍在链上 db.Error（如 q := db...; row := q.Row(); q.Error）。
