@@ -1,5 +1,11 @@
 
 
+## [v0.23.1] — 2026-12-29
+
+- tenant/scoper：关联 JOIN 注入租户/可见性谓词，scoper 谓词带主表限定并 fail-closed 处理关联表无同名列（#462 #463）
+
+关联问题单：gormx#462、gormx#463。
+
 ## [v0.23.0] — 2026-12-28
 
 - tenant：Save/OnConflict upsert 注入租户谓词（MySQL fail-closed ErrUpsertUnsupported）（#448）；子查询构建链 tenant.Subquery 强制租户上下文（#451）；注入谓词带表限定修 JOIN ambiguous column（#452）；scoper：Rule.Scope 谓词置首并括组用户条件防 Or 化（#449）；gormrepo：WithQueryDecorator 的 scope 覆盖 Preload 关联查询（#450）
