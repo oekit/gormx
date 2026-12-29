@@ -16,13 +16,20 @@
 //	// 内存面：同一份规则求值（服务层 CheckScope 的单源替身）
 //	if !rule.Allows(item, scoper.Subject{UID: uid, Admin: isAdmin}) { ... }
 //
-// # 关联加载与表限定（#463）
+// # 关联加载与表限定（#463、#466）
 //
 // 谓词列名带当前语句表限定（JOIN 同带 owner 列的表不再 ambiguous column）；
 // Joins/InnerJoins 按关联名声明的 JOIN（含嵌套 A.B）逐段并入可见性谓词到
 // ON：目标表带同名列 ownerColumn 时按同款规则过滤（含内置行分支），不带
 // 同名列时关联行 fail-closed 不可见（LEFT JOIN 关联为 nil、InnerJoins 整行
 // 过滤）；裸 SQL 形态的 JOIN 是调用方手写 SQL，不在可见性面内。
+//
+// Preload 关联查询同受可见性约束（#466）：gorm 的 Preload 回调另起独立
+// Statement 执行关联查询、不继承主语句的 scopes——Scope 把同一套可见性
+// scope 追加进 Statement.Preloads 的预载条件，关联查询（含嵌套 A.B 与
+// Associations）按自己的模型 schema 走 joinPredicates 同款规则（owner 列 /
+// 内置行分支；目标表不带同名列或规则缺失 ⇒ 1=0 fail-closed）。与调用方
+// Preload 条件（含 OR）以 pred AND (...) 组合。
 //
 // # 与两轨现状的关系
 //
@@ -135,6 +142,13 @@ func (r *Rule[T]) valid() bool {
 // JOIN 下关联为 nil，InnerJoins 等价于按关联表过滤。裸 SQL 形态的 JOIN
 // （Joins("LEFT JOIN assets a ON ...")）是调用方手写 SQL，不在可见性面内。
 //
+// Preload 关联查询（#466）同受可见性约束：挂在同一链上的 Preload(...) 关联
+// 查询带同款谓词（目标表带同名列 ownerColumn ⇒ owner = uid，配置内置行且
+// 目标也带 builtin 列时 owner = uid OR builtin = value；目标不带同名列或
+// 规则缺失 ⇒ 1=0 fail-closed），调用方 Preload 条件（含 OR）与谓词以 AND
+// 组合。Preload 须在 Scope 执行前挂到链上（db.Scopes(...).Preload(...)
+// 任一顺序均可；直接 rule.Scope(sub)(db) 后不能再追加 Preload）。
+//
 // 谓词位置纪律（#449）：Scope 既可直接调用，也可以经 db.Scopes 延迟挂接
 // （Execute 期才执行，届时调用方的 Where/Or 已在 WHERE 表达式列表里）。
 // 无论哪种挂接方式，谓词都放 WHERE 首位，且既有用户条件整体括成一个括号组
@@ -170,6 +184,7 @@ func (r *Rule[T]) Scope(sub Subject) func(db *gorm.DB) *gorm.DB {
 		injectScopeJoinPredicates(stmt, sc, func(target *schema.Schema, alias string) []gclause.Expression {
 			return r.joinPredicates(target, alias, sub)
 		})
+		injectScopePreloadPredicates(stmt, r.preloadScope(sub))
 		return db
 	}
 }
