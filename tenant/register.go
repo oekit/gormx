@@ -287,6 +287,11 @@ func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error 
 // ErrNoTenant 仍在链上 db.Error（如 q := db...; row := q.Row(); q.Error）。
 // Rows() 保持返回 (nil, ErrNoTenant)。
 //
+// 查询面软删除（#468）：表模型带 gorm.DeletedAt 时 gorm 自身注入的
+// deleted_at IS NULL 不受 DeletedIncluded 影响——Query/Row 链在
+// WithDeleted(ctx) 时把语句置为 Unscoped，单独 WithDeleted 的查询即包含软删
+// 行；Update/Delete 不置 Unscoped（WithDeleted 不改变软删写语义）。
+//
 // Row 链的 Raw 形态（#467）：Raw+Scan/Raw+Row/Rows() 在 ctx 已声明合法租户
 // （或 WithoutScope）时放行、SQL 原样执行（与 Raw+Find 同口径，裸 SQL 站点的
 // 租户条件须手工拼）；ctx 未声明租户仍以 ErrNoTenant fail-closed，非 Raw 的
@@ -341,6 +346,22 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		// 否则外键指向他租户的子行会把他租户父行字段读进本租户结果（Preload
 		// 已隔离、Joins 此前完全没有约束）。裸 SQL JOIN 不在谓词面内。
 		injectTenantJoinPredicates(tx.Statement, sc, cfg.column, tenantID, cfg.softDelete && !DeletedIncluded(tx.Statement.Context))
+	}
+
+	// #468：WithDeleted(ctx) 的 godoc 承诺「查询包含软删除行」——但表模型带
+	// gorm.DeletedAt 时 gorm 自身会在 BuildQuerySQL 期经 Schema.QueryClauses
+	// 注入一份独立的 deleted_at IS NULL，不受 tenant 的 DeletedIncluded 开关
+	// 影响：单独 WithDeleted 只关掉 tenant 自注入那份谓词，查询仍只剩未删行。
+	// 查询面（Query/Row 链）在 DeletedIncluded(ctx) 时把语句置为 Unscoped，
+	// 跳过 gorm 原生那份过滤（软删行真正可见）；写面（Update/Delete）仍走
+	// scope 本体——WithDeleted 不改变软删语义（硬删/恢复仍须叠加 gorm
+	// Unscoped()，与既有文档一致）。WithoutScope 整体跳过租户回调，不经此
+	// 分支（软删可见性仍归 gorm 的 Unscoped() 管）。
+	queryScope := func(tx *gorm.DB) {
+		if st := tx.Statement; st != nil && DeletedIncluded(st.Context) && !ScopeSkipped(st.Context) {
+			st.Unscoped = true
+		}
+		scope(tx)
 	}
 
 	setTenant := func(tx *gorm.DB) {
@@ -420,7 +441,7 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 	nameSet := cfg.callbackPrefix + ":set"
 
 	removals = append(removals, func() error { return db.Callback().Query().Remove(nameScope) })
-	if err := db.Callback().Query().Before("gorm:query").Register(nameScope, scope); err != nil {
+	if err := db.Callback().Query().Before("gorm:query").Register(nameScope, queryScope); err != nil {
 		return rollback(fmt.Errorf("gormx/tenant: 注册 Query 回调失败: %w", err))
 	}
 	removals = append(removals, func() error { return db.Callback().Update().Remove(nameScope) })
@@ -449,7 +470,7 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		if rawRowAllowed(tx) {
 			return
 		}
-		scope(tx)
+		queryScope(tx)
 		if errors.Is(tx.Error, ErrNoTenant) && singleRowQuery(tx) {
 			failClosedRow(tx)
 		}

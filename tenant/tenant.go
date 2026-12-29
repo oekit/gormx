@@ -19,7 +19,12 @@
 //     无法确认目标表是否有租户列时绝不放行，须显式 WithoutScope 逃生；
 //   - 显式逃生门 WithoutScope（跨租户对账/清理，调用方注释写明理由）；
 //   - 软删除谓词同事注入：表带 deleted_at 列且 ctx 未 WithDeleted ⇒
-//     deleted_at IS NULL；逃生门 WithDeleted 供清理/恢复/取证面；
+//     deleted_at IS NULL；逃生门 WithDeleted 供清理/恢复/取证面——查询面
+//     （Query/Row 链）单独 WithDeleted(ctx) 即包含软删行（同时跳过 gorm
+//     原生软删过滤，#468）；写面（Update/Delete）只跳过 tenant 自注入那份，
+//     gorm 原生软删过滤不受影响（硬删/恢复软删行须 WithDeleted + gorm
+//     Unscoped()；仅 Unscoped() 时 tenant 仍注入 deleted_at IS NULL ⇒ 闯及
+//     0 行）；
 //   - Create 回填：tenant_id 零值时从 ctx 归一值回填，显式写入优先（显式
 //     写入同样要求 ctx 有租户，否则须 WithoutScope）；单结构体、批量
 //     slice（Create(&[]T{...})）与 map（Model(&T{}).Create(map)）同口径；
@@ -137,7 +142,18 @@ func ScopeSkipped(ctx context.Context) bool {
 }
 
 // WithDeleted 标记 ctx「查询包含软删除行」（逃生门；调用方须在注释写明
-// 理由）。软删除谓词注入认这个标记。
+// 理由）。软删除谓词注入认这个标记（跳过 tenant 自注入的 deleted_at IS NULL）；
+// 查询面（Query/Row 链）同时跳过 gorm 原生软删过滤（#468），因此单独
+// WithDeleted(ctx) 的 Find/First/Row 即包含本租户软删行——不必再叠加 gorm
+// 的 Unscoped()。
+//
+// 组合语义（#468）：
+//   - WithDeleted(ctx).Find(...)：本租户含软删行（查询面作用域）；
+//   - Unscoped().Find(...)（ctx 未 WithDeleted）：tenant 仍注入 deleted_at
+//     IS NULL ⇒ 只见未删行；
+//   - WithDeleted(ctx).Unscoped().Find(...)：含软删行（既有写法，等价）；
+//   - 写面（Update/Delete）不受 WithDeleted 影响：只跳过 tenant 自注入谓词，
+//     gorm 原生软删过滤仍在——硬删/恢复软删行须 WithDeleted + gorm Unscoped()。
 func WithDeleted(ctx context.Context) context.Context {
 	return context.WithValue(ctx, includeDeletedKey{}, true)
 }
