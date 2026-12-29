@@ -209,6 +209,30 @@ func singleRowQuery(tx *gorm.DB) bool {
 	return !ok || !isRows
 }
 
+// rawRowStatement 报告当前 Row 回调链是否为调用方自写 SQL 的 Raw 形态：Schema
+// 缺失且 Statement.SQL 非空（#467）。gorm 的 Raw 只把 SQL 文本写进
+// Statement.SQL；Scan 经 Rows() 走 Row 回调链且执行前不解析 Dest ⇒ Schema 必为
+// nil。非 Raw 形态（如 Table(...).Where(...).Row()，SQL 文本为空）不在此列。
+func rawRowStatement(tx *gorm.DB) bool {
+	st := tx.Statement
+	return st != nil && st.Schema == nil && st.SQL.Len() > 0
+}
+
+// rawRowAllowed 报告 Raw 形态的 Row 链是否放行（#467）：ctx 显式 WithoutScope
+// 或已声明合法租户即放行——裸 SQL 调用方自负租户条件（包文档既有治理口径，
+// 与 Raw+Find 一致）；ctx 未声明租户仍以 ErrNoTenant fail-closed（绝不静默
+// 回落 Default 桶或全可见）。
+func rawRowAllowed(tx *gorm.DB) bool {
+	if !rawRowStatement(tx) {
+		return false
+	}
+	if ScopeSkipped(tx.Statement.Context) {
+		return true
+	}
+	_, ok := FromContext(tx.Statement.Context)
+	return ok
+}
+
 // rollbackCallbacks 逆序摘除本次 Register 已触达的回调并清 registered 登记。
 // 注册中途失败若不清理：registered 仍占位导致后续重试恒 ErrAlreadyRegistered，
 // 且已挂上的 Query/Update/Delete 回调构成半注册状态（隔离面不完整却已生效）。
@@ -262,6 +286,16 @@ func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error 
 // 非 nil *sql.Row——其 .Scan 返回 sql.ErrNoRows（不 panic、不读任何数据），
 // ErrNoTenant 仍在链上 db.Error（如 q := db...; row := q.Row(); q.Error）。
 // Rows() 保持返回 (nil, ErrNoTenant)。
+//
+// 查询面软删除（#468）：表模型带 gorm.DeletedAt 时 gorm 自身注入的
+// deleted_at IS NULL 不受 DeletedIncluded 影响——Query/Row 链在
+// WithDeleted(ctx) 时把语句置为 Unscoped，单独 WithDeleted 的查询即包含软删
+// 行；Update/Delete 不置 Unscoped（WithDeleted 不改变软删写语义）。
+//
+// Row 链的 Raw 形态（#467）：Raw+Scan/Raw+Row/Rows() 在 ctx 已声明合法租户
+// （或 WithoutScope）时放行、SQL 原样执行（与 Raw+Find 同口径，裸 SQL 站点的
+// 租户条件须手工拼）；ctx 未声明租户仍以 ErrNoTenant fail-closed，非 Raw 的
+// Schema 缺失（Table(...).Where(...).Row()）维持 ErrNoTenant。
 func Register(db *gorm.DB, opts ...RegisterOption) error {
 	if db == nil {
 		return errors.New("gormx/tenant: Register 需要非 nil *gorm.DB")
@@ -312,6 +346,22 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 		// 否则外键指向他租户的子行会把他租户父行字段读进本租户结果（Preload
 		// 已隔离、Joins 此前完全没有约束）。裸 SQL JOIN 不在谓词面内。
 		injectTenantJoinPredicates(tx.Statement, sc, cfg.column, tenantID, cfg.softDelete && !DeletedIncluded(tx.Statement.Context))
+	}
+
+	// #468：WithDeleted(ctx) 的 godoc 承诺「查询包含软删除行」——但表模型带
+	// gorm.DeletedAt 时 gorm 自身会在 BuildQuerySQL 期经 Schema.QueryClauses
+	// 注入一份独立的 deleted_at IS NULL，不受 tenant 的 DeletedIncluded 开关
+	// 影响：单独 WithDeleted 只关掉 tenant 自注入那份谓词，查询仍只剩未删行。
+	// 查询面（Query/Row 链）在 DeletedIncluded(ctx) 时把语句置为 Unscoped，
+	// 跳过 gorm 原生那份过滤（软删行真正可见）；写面（Update/Delete）仍走
+	// scope 本体——WithDeleted 不改变软删语义（硬删/恢复仍须叠加 gorm
+	// Unscoped()，与既有文档一致）。WithoutScope 整体跳过租户回调，不经此
+	// 分支（软删可见性仍归 gorm 的 Unscoped() 管）。
+	queryScope := func(tx *gorm.DB) {
+		if st := tx.Statement; st != nil && DeletedIncluded(st.Context) && !ScopeSkipped(st.Context) {
+			st.Unscoped = true
+		}
+		scope(tx)
 	}
 
 	setTenant := func(tx *gorm.DB) {
@@ -391,7 +441,7 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 	nameSet := cfg.callbackPrefix + ":set"
 
 	removals = append(removals, func() error { return db.Callback().Query().Remove(nameScope) })
-	if err := db.Callback().Query().Before("gorm:query").Register(nameScope, scope); err != nil {
+	if err := db.Callback().Query().Before("gorm:query").Register(nameScope, queryScope); err != nil {
 		return rollback(fmt.Errorf("gormx/tenant: 注册 Query 回调失败: %w", err))
 	}
 	removals = append(removals, func() error { return db.Callback().Update().Remove(nameScope) })
@@ -411,7 +461,16 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 	// #421：Row 链 fail-closed 时还要挂上非 nil *sql.Row，否则 gorm 的 Row()
 	// 因 Dest 不是 *sql.Row 返回 nil，调用方 .Scan/.Err 即 nil 解引用 panic。
 	rowScope := func(tx *gorm.DB) {
-		scope(tx)
+		// #467：Raw+Scan（Scan 经 Rows()）/Raw+Row/Rows() 走 Row 回调链，且执行
+		// 前不解析 Dest ⇒ Statement.Schema 恒为 nil、此前对合法租户 ctx 也一律
+		// ErrNoTenant，与包文档「Raw/Exec 裸 SQL 不经过回调、租户条件须手工拼」
+		// 及 Raw+Find 的可用性口径矛盾。Raw 形态（Schema==nil 且 SQL 非空）在
+		// ctx 已声明合法租户（或 WithoutScope）时放行、SQL 原样执行；未声明租户
+		// 仍 fail-closed；非 Raw 的 Schema 缺失维持 ErrNoTenant。
+		if rawRowAllowed(tx) {
+			return
+		}
+		queryScope(tx)
 		if errors.Is(tx.Error, ErrNoTenant) && singleRowQuery(tx) {
 			failClosedRow(tx)
 		}
