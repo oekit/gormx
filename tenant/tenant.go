@@ -35,6 +35,13 @@
 //   - Row() fail-closed 形态（#421）：Row 链以 ErrNoTenant 失败时 Row() 仍
 //     返回非 nil *sql.Row——.Scan 返回 sql.ErrNoRows（不 panic、不读任何
 //     数据），ErrNoTenant 留在链上 db.Error；Rows() 返回 (nil, ErrNoTenant)；
+//   - JOIN 式预加载（#462）：`Joins("Parent")` / `InnerJoins("Parent")`
+//     （gorm 关联名形态，含嵌套 `A.B`）的关联表带租户列时，`tenant_id = ?`
+//     （及软删除 `deleted_at IS NULL`）并入该 JOIN 的 ON 条件——跨租户外键
+//     的子行加载不到他租户父行（LEFT JOIN 下关联为 nil，与 Preload 一致；
+//     InnerJoins 等价于按关联表过滤）；关联目标为无租户列的全局表不受
+//     影响；裸 SQL 形态 `Joins("LEFT JOIN parents p ON ...")` 是调用方手写
+//     的 SQL，关联表不在谓词面内（与 Raw/Exec 同口径，须自行拼租户条件）；
 //   - Raw/Exec 裸 SQL 不经过回调：裸 SQL 站点的租户条件须手工拼（与
 //     scoper 相同的治理口径声明）。
 //   - 子查询链必须自带租户上下文（#451）：gorm 渲染 *gorm.DB 占位实参
