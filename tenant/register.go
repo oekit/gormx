@@ -209,6 +209,30 @@ func singleRowQuery(tx *gorm.DB) bool {
 	return !ok || !isRows
 }
 
+// rawRowStatement 报告当前 Row 回调链是否为调用方自写 SQL 的 Raw 形态：Schema
+// 缺失且 Statement.SQL 非空（#467）。gorm 的 Raw 只把 SQL 文本写进
+// Statement.SQL；Scan 经 Rows() 走 Row 回调链且执行前不解析 Dest ⇒ Schema 必为
+// nil。非 Raw 形态（如 Table(...).Where(...).Row()，SQL 文本为空）不在此列。
+func rawRowStatement(tx *gorm.DB) bool {
+	st := tx.Statement
+	return st != nil && st.Schema == nil && st.SQL.Len() > 0
+}
+
+// rawRowAllowed 报告 Raw 形态的 Row 链是否放行（#467）：ctx 显式 WithoutScope
+// 或已声明合法租户即放行——裸 SQL 调用方自负租户条件（包文档既有治理口径，
+// 与 Raw+Find 一致）；ctx 未声明租户仍以 ErrNoTenant fail-closed（绝不静默
+// 回落 Default 桶或全可见）。
+func rawRowAllowed(tx *gorm.DB) bool {
+	if !rawRowStatement(tx) {
+		return false
+	}
+	if ScopeSkipped(tx.Statement.Context) {
+		return true
+	}
+	_, ok := FromContext(tx.Statement.Context)
+	return ok
+}
+
 // rollbackCallbacks 逆序摘除本次 Register 已触达的回调并清 registered 登记。
 // 注册中途失败若不清理：registered 仍占位导致后续重试恒 ErrAlreadyRegistered，
 // 且已挂上的 Query/Update/Delete 回调构成半注册状态（隔离面不完整却已生效）。
@@ -262,6 +286,11 @@ func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error 
 // 非 nil *sql.Row——其 .Scan 返回 sql.ErrNoRows（不 panic、不读任何数据），
 // ErrNoTenant 仍在链上 db.Error（如 q := db...; row := q.Row(); q.Error）。
 // Rows() 保持返回 (nil, ErrNoTenant)。
+//
+// Row 链的 Raw 形态（#467）：Raw+Scan/Raw+Row/Rows() 在 ctx 已声明合法租户
+// （或 WithoutScope）时放行、SQL 原样执行（与 Raw+Find 同口径，裸 SQL 站点的
+// 租户条件须手工拼）；ctx 未声明租户仍以 ErrNoTenant fail-closed，非 Raw 的
+// Schema 缺失（Table(...).Where(...).Row()）维持 ErrNoTenant。
 func Register(db *gorm.DB, opts ...RegisterOption) error {
 	if db == nil {
 		return errors.New("gormx/tenant: Register 需要非 nil *gorm.DB")
@@ -411,6 +440,15 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 	// #421：Row 链 fail-closed 时还要挂上非 nil *sql.Row，否则 gorm 的 Row()
 	// 因 Dest 不是 *sql.Row 返回 nil，调用方 .Scan/.Err 即 nil 解引用 panic。
 	rowScope := func(tx *gorm.DB) {
+		// #467：Raw+Scan（Scan 经 Rows()）/Raw+Row/Rows() 走 Row 回调链，且执行
+		// 前不解析 Dest ⇒ Statement.Schema 恒为 nil、此前对合法租户 ctx 也一律
+		// ErrNoTenant，与包文档「Raw/Exec 裸 SQL 不经过回调、租户条件须手工拼」
+		// 及 Raw+Find 的可用性口径矛盾。Raw 形态（Schema==nil 且 SQL 非空）在
+		// ctx 已声明合法租户（或 WithoutScope）时放行、SQL 原样执行；未声明租户
+		// 仍 fail-closed；非 Raw 的 Schema 缺失维持 ErrNoTenant。
+		if rawRowAllowed(tx) {
+			return
+		}
 		scope(tx)
 		if errors.Is(tx.Error, ErrNoTenant) && singleRowQuery(tx) {
 			failClosedRow(tx)

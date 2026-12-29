@@ -42,8 +42,12 @@
 //     InnerJoins 等价于按关联表过滤）；关联目标为无租户列的全局表不受
 //     影响；裸 SQL 形态 `Joins("LEFT JOIN parents p ON ...")` 是调用方手写
 //     的 SQL，关联表不在谓词面内（与 Raw/Exec 同口径，须自行拼租户条件）；
-//   - Raw/Exec 裸 SQL 不经过回调：裸 SQL 站点的租户条件须手工拼（与
-//     scoper 相同的治理口径声明）。
+//   - Raw/Exec 裸 SQL 不渲染租户谓词（#467）：裸 SQL 站点的租户条件须手工
+//     拼（与 scoper 相同的治理口径声明）。Exec 与 Raw+Find 不经过谓词渲染；
+//     Raw+Scan（经 Rows()）与 Raw+Row/Rows() 走 Row 回调链——ctx 已声明合法
+//     租户（或 WithoutScope）时放行、SQL 原样执行（与 Raw+Find 同口径）；ctx
+//     未声明租户仍以 ErrNoTenant fail-closed；非 Raw 的 Schema 缺失（如
+//     Table(...).Where(...).Row()）维持 ErrNoTenant。
 //   - 子查询链必须自带租户上下文（#451）：gorm 渲染 *gorm.DB 占位实参
 //     （如 Where("id IN (?)", sub)）时用全新 Statement 现场执行内层链，且
 //     不回传内层错误——直接从根 db 建的子链（db.Model(&T{}).Select("id")，
