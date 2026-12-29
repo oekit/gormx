@@ -1,5 +1,11 @@
 
 
+## [v0.23.2] — 2026-12-30
+
+- scoper Preload 套用可见性谓词；tenant Raw+Scan/Row 放行已声明租户；WithDeleted 查询面可见软删行（#466 #467 #468）
+
+关联问题单：gormx#466、gormx#467、gormx#468。
+
 ## [v0.23.1] — 2026-12-29
 
 - tenant/scoper：关联 JOIN 注入租户/可见性谓词，scoper 谓词带主表限定并 fail-closed 处理关联表无同名列（#462 #463）
