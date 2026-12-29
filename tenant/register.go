@@ -245,6 +245,13 @@ func rollbackCallbacks(db *gorm.DB, removals []func() error, cause error) error 
 // DoNothing 不改写既有行不受影响；MySQL 方言（ON DUPLICATE KEY UPDATE 无
 // WHERE）直接以 ErrUpsertUnsupported fail-closed（WithoutScope 放行）。
 //
+// JOIN 式预加载面（#462）：Joins/InnerJoins 按关联名声明的 JOIN（含嵌套
+// A.B）逐段解析关联 schema，目标表带租户列即把 tenant_id 谓词（含软删除
+// 谓词）并入该 JOIN 的 ON 条件（LEFT JOIN 下他租户关联为 nil、与 Preload
+// 一致；InnerJoins 等价于按关联表过滤）。裸 SQL 形态的 JOIN
+// （Joins("LEFT JOIN parents p ON ...")）是调用方自己写的 SQL，关联表不在
+// 谓词面内。
+//
 // 子查询面（#451）：当 *gorm.DB 作为占位实参传入外层查询（Where("id IN (?)",
 // sub)）时，gorm 用全新 Statement 现场执行内层链且不回传其错误——子链
 // 必须自带租户上下文（db.WithContext(ctx) 或 [Subquery] 构造），否则内层
@@ -301,6 +308,10 @@ func Register(db *gorm.DB, opts ...RegisterOption) error {
 			preds = append(preds, clause.Eq{Column: clause.Column{Name: "deleted_at", Table: sc.Table}, Value: nil})
 		}
 		prependScopedPredicates(tx.Statement, preds)
+		// #462：JOIN 式预加载（Joins("Parent")）的关联表同样要带租户谓词，
+		// 否则外键指向他租户的子行会把他租户父行字段读进本租户结果（Preload
+		// 已隔离、Joins 此前完全没有约束）。裸 SQL JOIN 不在谓词面内。
+		injectTenantJoinPredicates(tx.Statement, sc, cfg.column, tenantID, cfg.softDelete && !DeletedIncluded(tx.Statement.Context))
 	}
 
 	setTenant := func(tx *gorm.DB) {

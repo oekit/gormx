@@ -16,6 +16,14 @@
 //	// 内存面：同一份规则求值（服务层 CheckScope 的单源替身）
 //	if !rule.Allows(item, scoper.Subject{UID: uid, Admin: isAdmin}) { ... }
 //
+// # 关联加载与表限定（#463）
+//
+// 谓词列名带当前语句表限定（JOIN 同带 owner 列的表不再 ambiguous column）；
+// Joins/InnerJoins 按关联名声明的 JOIN（含嵌套 A.B）逐段并入可见性谓词到
+// ON：目标表带同名列 ownerColumn 时按同款规则过滤（含内置行分支），不带
+// 同名列时关联行 fail-closed 不可见（LEFT JOIN 关联为 nil、InnerJoins 整行
+// 过滤）；裸 SQL 形态的 JOIN 是调用方手写 SQL，不在可见性面内。
+//
 // # 与两轨现状的关系
 //
 // 消费方此前的三变体（ApplyScope / ApplyScopeOrBuiltin / ApplyScopeWithSystem）
@@ -34,6 +42,7 @@ package scoper
 import (
 	"gorm.io/gorm"
 	gclause "gorm.io/gorm/clause"
+	"gorm.io/gorm/schema"
 )
 
 // Subject 是一次可见性判定的主体。
@@ -110,8 +119,21 @@ func (r *Rule[T]) valid() bool {
 // Scope 返回 SQL 面的 GORM scope 函数：
 //
 //   - Admin：恒等 scope（全量，不过滤）；
-//   - 规则缺失：注入恒假 1=0（fail-closed，绝不无过滤放行）；
+//   - 规则缺失或语句表名不可判定：注入恒假 1=0（fail-closed，绝不无过滤放行）；
 //   - 其余：WHERE owner = uid（配置了内置行时为 owner = uid OR col = val）。
+//
+// 谓词列名带表限定（#463）：owner / builtin 列用当前语句表名限定（如
+// `scoped_tasks`.`uid` = ?）——裸列名在主查询 JOIN 另一张同带 owner 列的
+// 表时撞名，SQL 直接报 ambiguous column name。语句表名取自 gorm 解析后的
+// Statement.Table（Scope 执行早于 gorm 自身的模型解析，这里按 Model/Dest
+// 现场解析）；表名不可判定时按 fail-closed 注入 1=0。
+//
+// 关联 JOIN 同受可见性约束（#463）：Joins/InnerJoins 按关联名声明的 JOIN
+// （含嵌套 A.B）逐段解析关联 schema——目标表带同名列 ownerColumn 时把
+// 同款谓词（含内置行分支）以关联表别名限定并入该 JOIN 的 ON；目标表不带
+// 同名列（或规则缺失）时关联行按 fail-closed 不可见（ON 加 1=0）：LEFT
+// JOIN 下关联为 nil，InnerJoins 等价于按关联表过滤。裸 SQL 形态的 JOIN
+// （Joins("LEFT JOIN assets a ON ...")）是调用方手写 SQL，不在可见性面内。
 //
 // 谓词位置纪律（#449）：Scope 既可直接调用，也可以经 db.Scopes 延迟挂接
 // （Execute 期才执行，届时调用方的 Where/Or 已在 WHERE 表达式列表里）。
@@ -126,20 +148,49 @@ func (r *Rule[T]) Scope(sub Subject) func(db *gorm.DB) *gorm.DB {
 		if sub.Admin {
 			return db
 		}
+		if db == nil || db.Statement == nil {
+			return db
+		}
+		stmt := db.Statement
+		sc := ensureScopeSchema(stmt)
+		table := stmt.Table
 		var pred gclause.Expression
 		switch {
-		case !r.valid():
+		case !r.valid() || table == "":
 			pred = gclause.Expr{SQL: "1=0"}
 		case r.builtin != nil:
 			pred = gclause.Or(
-				gclause.Eq{Column: gclause.Column{Name: r.ownerColumn}, Value: sub.UID},
-				gclause.Eq{Column: gclause.Column{Name: r.builtin.column}, Value: r.builtin.value},
+				gclause.Eq{Column: gclause.Column{Name: r.ownerColumn, Table: table}, Value: sub.UID},
+				gclause.Eq{Column: gclause.Column{Name: r.builtin.column, Table: table}, Value: r.builtin.value},
 			)
 		default:
-			pred = gclause.Eq{Column: gclause.Column{Name: r.ownerColumn}, Value: sub.UID}
+			pred = gclause.Eq{Column: gclause.Column{Name: r.ownerColumn, Table: table}, Value: sub.UID}
 		}
-		return prependScopePredicate(db, pred)
+		db = prependScopePredicate(db, pred)
+		injectScopeJoinPredicates(stmt, sc, func(target *schema.Schema, alias string) []gclause.Expression {
+			return r.joinPredicates(target, alias, sub)
+		})
+		return db
 	}
+}
+
+// joinPredicates 生成单个关联 JOIN 的可见性谓词（#463）：
+//
+//   - 规则不完整或关联目标 schema 不带同名列 ownerColumn：1=0 fail-closed
+//     （无法判定关联行归属时宁可全不可见，与包级 fail-closed 契约同口径；
+//     此前关联行完全不受约束，主体持有指向他人行的外键即可经 Joins 读到）；
+//   - 目标带 ownerColumn：<别名>.ownerColumn = uid；配置了内置行且目标也带
+//     builtin 列时同主表形态为 (owner = uid OR builtin = value)。
+func (r *Rule[T]) joinPredicates(target *schema.Schema, alias string, sub Subject) []gclause.Expression {
+	if !r.valid() || target == nil || target.LookUpField(r.ownerColumn) == nil {
+		return []gclause.Expression{gclause.Expr{SQL: "1=0"}}
+	}
+	owner := gclause.Eq{Column: gclause.Column{Name: r.ownerColumn, Table: alias}, Value: sub.UID}
+	if r.builtin != nil && target.LookUpField(r.builtin.column) != nil {
+		return []gclause.Expression{gclause.Or(owner,
+			gclause.Eq{Column: gclause.Column{Name: r.builtin.column, Table: alias}, Value: r.builtin.value})}
+	}
+	return []gclause.Expression{owner}
 }
 
 // groupedWhereExpr 把既有 WHERE 表达式整体括成 (...)：内部按

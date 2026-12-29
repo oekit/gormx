@@ -200,11 +200,13 @@ func TestRule_ScopeSQLShape(t *testing.T) {
 
 	tx := dry.Model(&scopedTask{}).Scopes(testRule().Scope(Subject{UID: 7})).Find(&[]scopedTask{})
 	sql := tx.Statement.SQL.String()
-	if !strings.Contains(sql, "`uid` = ?") {
-		t.Errorf("应有 owner 等值条件, got: %s", sql)
+	// #463：谓词列名带主表限定（`scoped_tasks`.`uid`）——裸列名在 JOIN 同带
+	// owner 列的表时撞名 ambiguous column name。
+	if !strings.Contains(sql, "`scoped_tasks`.`uid` = ?") {
+		t.Errorf("应有带主表限定的 owner 等值条件, got: %s", sql)
 	}
-	if !strings.Contains(sql, "`is_builtin` = ?") {
-		t.Errorf("应有内置行 OR 分支, got: %s", sql)
+	if !strings.Contains(sql, "`scoped_tasks`.`is_builtin` = ?") {
+		t.Errorf("应有带主表限定的内置行 OR 分支, got: %s", sql)
 	}
 
 	tx = dry.Model(&scopedTask{}).Scopes(
