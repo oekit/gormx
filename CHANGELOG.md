@@ -1,5 +1,11 @@
 
 
+## [v0.23.3] — 2026-12-30
+
+- scoper 嵌套点号 Preload 逐层前缀注入可见性谓词（#473）
+
+关联问题单：gormx#473。
+
 ## [v0.23.2] — 2026-12-30
 
 - scoper Preload 套用可见性谓词；tenant Raw+Scan/Row 放行已声明租户；WithDeleted 查询面可见软删行（#466 #467 #468）
