@@ -1,5 +1,11 @@
 
 
+## [v0.24.0] — 2027-01-01
+
+- auditseal：新增防篡改审计哈希链封装（Seal/Verify，MySQL GET_LOCK 串行化且锁覆盖完整事务 COMMIT 后才释放）；RELEASE_LOCK 失败改 logx.Warn 留痕（#480 #481 #484）
+
+关联问题单：gormx#484。
+
 ## [v0.23.3] — 2026-12-30
 
 - scoper 嵌套点号 Preload 逐层前缀注入可见性谓词（#473）
