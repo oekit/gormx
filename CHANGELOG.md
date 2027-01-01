@@ -1,5 +1,12 @@
 
 
+## [v0.24.1] — 2027-01-01
+
+- fix(auditseal)：Verify 分页改 offset + 已密封行 chain_seq 严格递增校验——重复 chain_seq 时 keyset 游标（WHERE chain_seq > last）跨页跳过同序号剩余行，篡改尾行可假绿（3 行表 seq 1,2,2 实测返回 OK:true）（#488）
+- auditseal 新增 verify_pagination_test.go：重复 seq + 篡改尾行 batch=2 必须判红、正常链 batch=1 三行全通过（#489）
+
+关联问题单：gormx#488。
+
 ## [v0.24.0] — 2027-01-01
 
 - auditseal：新增防篡改审计哈希链封装（Seal/Verify，MySQL GET_LOCK 串行化且锁覆盖完整事务 COMMIT 后才释放）；RELEASE_LOCK 失败改 logx.Warn 留痕（#480 #481 #484）
