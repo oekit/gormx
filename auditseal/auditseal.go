@@ -159,24 +159,44 @@ func Verify[T any](ctx context.Context, db *gorm.DB, spec Spec[T], batch int) (a
 		batch = 500
 	}
 
+	// 分页不能用 chain_seq > last 的 keyset：重复 chain_seq（并发分叉/篡改/
+	// 数据损坏）跨页时会被静默跳过（gormx#488）。改为按 chain_seq 排序的
+	// offset 分页（并列用 chain_prev/chain_hash 决胜，顺序稳定），并对读取到
+	// 的已密封行校验 chain_seq 严格递增（重复/乱序直接判断点）。
 	var recs []auditchain.Record
-	var last int64
+	var prevSeq int64 = -1
+	offset := 0
 	for {
 		var page []*T
-		if err := db.WithContext(ctx).Where("chain_seq > ?", last).Order("chain_seq ASC").Limit(batch).Find(&page).Error; err != nil {
+		if err := db.WithContext(ctx).
+			Where("chain_seq > 0").
+			Order("chain_seq ASC, chain_prev ASC, chain_hash ASC").
+			Limit(batch).Offset(offset).Find(&page).Error; err != nil {
 			return res, err
 		}
 		if len(page) == 0 {
 			break
 		}
+		offset += len(page)
 		for _, r := range page {
+			seq := spec.Seq(r)
+			if prevSeq >= 0 && seq <= prevSeq {
+				res.OK = false
+				res.Checked = int64(len(recs))
+				res.FirstBrokenID = strconv.FormatInt(seq, 10)
+				res.Reason = fmt.Sprintf("chain_seq 非严格递增（上一条 %d，当前 %d）——重复/乱序", prevSeq, seq)
+				return res, nil
+			}
+			prevSeq = seq
 			recs = append(recs, auditchain.Record{
-				ID:        strconv.FormatInt(spec.Seq(r), 10),
+				ID:        strconv.FormatInt(seq, 10),
 				Canonical: chain.Canonicalize(r),
 				PrevHash:  spec.PrevHash(r),
 				Hash:      spec.Hash(r),
 			})
-			last = spec.Seq(r)
+		}
+		if len(page) < batch {
+			break
 		}
 	}
 	if len(recs) == 0 {
