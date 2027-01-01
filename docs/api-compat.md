@@ -45,7 +45,7 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 
 ## 本仓承诺
 
-本仓无嵌套模块（仅根 `go.mod`），生产包共 12 个，清单全覆盖。
+本仓无嵌套模块（仅根 `go.mod`），生产包共 13 个，清单全覆盖。
 下表 `since` 列即**承诺起点**（当前级别承诺自哪一版起生效），与
 `api-lifecycle.yaml` 逐行严格一致（`--check-compat-doc` 门禁核对）：
 
@@ -60,6 +60,7 @@ breaking = 改已有导出符号的签名 / 改可观测语义 / 改默认值 / 
 | `scoper` | Experimental | v0.11.3 | 行级 scope 双轨面，不承诺兼容，升级风险自负 |
 | `datatypes` | Experimental | v0.11.3 | 泛型 JSON 列类型（新包），不承诺兼容 |
 | `tenant` | Experimental | v0.20.0 | 多租户强制谓词注入（新包），不承诺兼容（v0.20.0 缺租户 fail-closed：FromContext 返回 ok，回调报 ErrNoTenant） |
+| `auditseal` | Experimental | v0.24.0 | GORM 审计行哈希链密封宿主件（新包，#480），不承诺兼容，升级风险自负 |
 | `internal/sqlident` | Experimental | v0.11.14 | internal 白名单正则单源，外部不可 import |
 | `internal/sqltext` | Experimental | v0.11.14 | internal 顶层切分单源，外部不可 import |
 | `internal/openconfig` | Experimental | v0.21.0 | internal OpenOption 解析/装配单源，外部不可 import |

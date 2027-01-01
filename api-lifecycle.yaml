@@ -43,7 +43,7 @@ packages:
     since: v0.6.1
     reason: GORM 仓储实现（GormRepository[T,ID]/BatchCreate/GetByIDForUpdate/查询装饰器与 scope 注入），crud 接口的规范 GORM 侧落地，与 crud 同波演进。按本清单口径实测消费方 1 个仓 1 个生产 import 文件（oekit/data：gormrepo/shell.go；data/cached 两个集成测试文件单列测试面）。破坏史：v0.6.0 BREAKING 主键泛型化（GormRepository[T] → [T, ID comparable]，WithQueryDecorator/WithScopeRequired 维持 [T] 不迁移）为最后已公告 breaking；v0.11.15 #194 GetByIDForUpdate 主键列名 schema 解析属修复「非 id 主键 100% no such column」的失实承诺收敛（向文档已声明语义收敛的 bug 修复，不计 breaking），v0.14.1 分页 tiebreaker 对齐 #95 口径、v0.17.0 BatchCreate 显式事务消除部分提交同为收敛修复。故稳定承诺自 v0.6.1（最后 breaking v0.6.0 的下一发布版）起算。
 
-  # ── Experimental（8 个）：零生产消费方 / internal 内部件 / 新包判据未成熟 ──
+  # ── Experimental（9 个）：零生产消费方 / internal 内部件 / 新包判据未成熟 ──
   - pkg: migrate
     level: Experimental
     since: v0.16.1
@@ -68,6 +68,10 @@ packages:
     level: Experimental
     since: v0.20.0
     reason: 多租户强制谓词注入子包（#225，经 GORM 回调 Register 的存储层强制注入面，与 scoper 调用侧显式 Scopes 互补）。按本清单口径实测消费方 0 个仓 0 个 import 文件。v0.15.0 新落地（2026-11-24），注入语义（谓词强制/Default 桶/软删谓词/WithoutScope 逃生门）尚未经生产下游验证，定级 Experimental、升级风险自负。v0.20.0 BREAKING：缺失租户上下文由隐式回落 Default 改为 fail-closed——FromContext 改返回 (string, bool) 并新增 Lookup(ctx) (string, bool)，GORM Query/Update/Delete/Create 回调在无租户且未 WithoutScope 时报 ErrNoTenant（显式 Default 桶经 NewContext(ctx, Default/"")）。
+  - pkg: auditseal
+    level: Experimental
+    since: v0.24.0
+    reason: GORM 审计行 append-only 哈希链密封宿主件（#480 新落地）：Seal 在事务 + MySQL GET_LOCK 咨询锁下串行化「读链尾→计算→插入」并写入链列，Verify 校验链并对存量未密封历史行 WithAnchor 锚定；纯计算消费 oekit/pkg/auditchain 内核，本包只做方言与事务宿主。按本清单口径实测消费方 0 个仓 0 个 import 文件——零生产下游按口径默认 Experimental、升级风险自负；自落地无 breaking，since 取首次落地发布版 v0.24.0。
   - pkg: internal/sqlident
     level: Experimental
     since: v0.11.14
