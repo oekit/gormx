@@ -88,30 +88,11 @@ func Seal[T any](ctx context.Context, db *gorm.DB, spec Spec[T], rows []*T) erro
 		return err
 	}
 
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var mysql bool
-		if d := tx.Dialector; d != nil {
-			mysql = d.Name() == "mysql"
-		}
-		if mysql {
-			var got int
-			// 锁与后续读写在**同一事务连接**上（GET_LOCK 连接级）。
-			if err := tx.Raw("SELECT GET_LOCK(?, 10)", lockName).Scan(&got).Error; err != nil {
-				return fmt.Errorf("auditseal: 获取链锁失败: %w", err)
-			}
-			if got != 1 {
-				return fmt.Errorf("auditseal: 链锁 10s 内未获取（并发写入过密）")
-			}
-			defer func() {
-				// 事务回滚也会走到这里；RELEASE_LOCK 失败不影响主结论，但必须留痕
-				// （会话锁可能泄漏到持锁连接关闭，池 lifetime 兜底）。
-				if uerr := tx.Exec("SELECT RELEASE_LOCK(?)", lockName).Error; uerr != nil {
-					auditLog.Warn("auditseal: 释放链锁失败（事务结论不受影响；会话锁可能泄漏到持锁连接关闭）",
-						"lock", lockName, logx.ErrKey, uerr)
-				}
-			}()
-		}
-
+	// sealInTx 是事务内的「读链尾 → 计算 → 插入」。锁必须由调用方在**事务外层**
+	// 持有：GORM 的 Transaction 回调 defer 在 Commit 之前执行——若把
+	// RELEASE_LOCK 放进回调，事务未提交就释放锁，第二个副本会读到旧链尾 ⇒
+	// 链分叉（gormx#484）。
+	sealInTx := func(tx *gorm.DB) error {
 		var tailSeq int64
 		tailHash := auditchain.GenesisHash
 		row := tx.Raw(fmt.Sprintf("SELECT chain_seq, chain_hash FROM %s WHERE chain_seq > 0 ORDER BY chain_seq DESC LIMIT 1", spec.Table)).Row()
@@ -135,6 +116,32 @@ func Seal[T any](ctx context.Context, db *gorm.DB, spec Spec[T], rows []*T) erro
 		}
 
 		return tx.CreateInBatches(rows, 100).Error
+	}
+
+	if db.Dialector == nil || db.Name() != "mysql" {
+		return db.WithContext(ctx).Transaction(sealInTx)
+	}
+
+	// MySQL：GET_LOCK 是连接级会话锁。用 Connection 把连接钉住，锁在**外层**
+	// 拿/放，内层 Transaction 在该连接上做完整提交/回滚——锁作用域覆盖 Commit。
+	return db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
+		var got int
+		if err := conn.WithContext(ctx).Raw("SELECT GET_LOCK(?, 10)", lockName).Scan(&got).Error; err != nil {
+			return fmt.Errorf("auditseal: 获取链锁失败: %w", err)
+		}
+		if got != 1 {
+			return fmt.Errorf("auditseal: 链锁 10s 内未获取（并发写入过密）")
+		}
+		defer func() {
+			// 此时 Transaction 已结束（Commit/Rollback 完成）；收尾用 Background，
+			// 调用方 ctx 已取消也要尽力解锁。失败不影响主结论但必须留痕
+			// （会话锁可能泄漏到持锁连接关闭，池 lifetime 兜底）。
+			if uerr := conn.WithContext(context.Background()).Exec("SELECT RELEASE_LOCK(?)", lockName).Error; uerr != nil {
+				auditLog.Warn("auditseal: 释放链锁失败（事务结论不受影响；会话锁可能泄漏到持锁连接关闭）",
+					"lock", lockName, logx.ErrKey, uerr)
+			}
+		}()
+		return conn.WithContext(ctx).Transaction(sealInTx)
 	})
 }
 
