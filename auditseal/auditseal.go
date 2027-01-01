@@ -83,6 +83,14 @@ func Seal[T any](ctx context.Context, db *gorm.DB, spec Spec[T], rows []*T) erro
 	if db == nil {
 		return errors.New("auditseal: db 为 nil")
 	}
+	// nil 行元素预检：必须在事务与链锁之前 fail-fast——否则 Spec.Set/Fields 会
+	// 解引用空指针 panic（gormx#492），且 MySQL 分支会先拿锁再 panic、前面
+	// 合法行被就地回填链字段留下部分副作用。
+	for i, r := range rows {
+		if r == nil {
+			return fmt.Errorf("auditseal: rows[%d] 为 nil", i)
+		}
+	}
 	chain, lockName, err := spec.validate()
 	if err != nil {
 		return err
