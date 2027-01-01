@@ -85,7 +85,10 @@ func Seal[T any](ctx context.Context, db *gorm.DB, spec Spec[T], rows []*T) erro
 	}
 
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		mysql := tx.Dialector != nil && tx.Dialector.Name() == "mysql"
+		var mysql bool
+		if d := tx.Dialector; d != nil {
+			mysql = d.Name() == "mysql"
+		}
 		if mysql {
 			var got int
 			// 锁与后续读写在**同一事务连接**上（GET_LOCK 连接级）。
