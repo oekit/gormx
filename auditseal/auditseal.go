@@ -35,6 +35,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oekit/logx"
 	"github.com/oekit/pkg/auditchain"
 	"gorm.io/gorm"
 )
@@ -54,6 +55,9 @@ type Spec[T any] struct {
 }
 
 var tableRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// auditLog 遵循 SDK 包延迟解析约定（调用方 SetDefault 后生效）。
+var auditLog = logx.Delegating("gormx.auditseal")
 
 func (s Spec[T]) validate() (*auditchain.Chain[*T], string, error) {
 	if !tableRe.MatchString(s.Table) {
@@ -99,8 +103,12 @@ func Seal[T any](ctx context.Context, db *gorm.DB, spec Spec[T], rows []*T) erro
 				return fmt.Errorf("auditseal: 链锁 10s 内未获取（并发写入过密）")
 			}
 			defer func() {
-				// 事务回滚也会走到这里；RELEASE_LOCK 失败不影响主结论，交由调用方日志。
-				_ = tx.Exec("SELECT RELEASE_LOCK(?)", lockName).Error
+				// 事务回滚也会走到这里；RELEASE_LOCK 失败不影响主结论，但必须留痕
+				// （会话锁可能泄漏到持锁连接关闭，池 lifetime 兜底）。
+				if uerr := tx.Exec("SELECT RELEASE_LOCK(?)", lockName).Error; uerr != nil {
+					auditLog.Warn("auditseal: 释放链锁失败（事务结论不受影响；会话锁可能泄漏到持锁连接关闭）",
+						"lock", lockName, logx.ErrKey, uerr)
+				}
 			}()
 		}
 
