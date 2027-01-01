@@ -39,8 +39,6 @@ github.com/ncruces/go-strftime v1.2.2 h1:EljmgLkZ6IyiDMzRD5fhgaHsXaZyoa7ZTI06o9R
 github.com/ncruces/go-strftime v1.2.2/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=
 github.com/oekit/logx v0.20.2 h1:LT8GpGf+rfLoDjT169hxywBaj1hXZM8pJxTAK/NU1J0=
 github.com/oekit/logx v0.20.2/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
-github.com/oekit/pkg v0.94.3 h1:opOtLosKhNlOrv7CUaicQV0M0yJeNXaYYoU368eaCoE=
-github.com/oekit/pkg v0.94.3/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
 github.com/oekit/pkg v0.94.4 h1:g0vowHXLyoW9TG8K0MXVrbJVHtNK2P/nzU3Dc+PR6mo=
 github.com/oekit/pkg v0.94.4/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=

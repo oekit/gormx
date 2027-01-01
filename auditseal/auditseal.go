@@ -21,6 +21,8 @@
 // 启用前的历史行 chain_seq = 0（未密封）。链从第一批密封行的 seq=1 起算；
 // 校验时若首行 prev 不等于 GenesisHash（说明前面有未密封历史行），自动改用
 // WithAnchor(首行 prev) 锚定，既不做假断也不假装覆盖了历史。
+//
+// 生命周期: Experimental
 package auditseal
 
 import (
