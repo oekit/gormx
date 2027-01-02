@@ -8,7 +8,7 @@
 ## 安装
 
 ```bash
-go get github.com/oekit/gormx@v0.24.1
+go get github.com/oekit/gormx@v0.24.2
 ```
 
 ## 这个仓库做什么
