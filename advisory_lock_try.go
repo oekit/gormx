@@ -37,10 +37,10 @@ func TryRunWithAdvisoryLock(ctx context.Context, db *gorm.DB, key int64, cleanup
 	}
 	var ran bool
 	run := func(conn *gorm.DB) error {
-		acquired, err := tryLock(conn, dialect, lockSQL, key)
-		if err != nil {
+		acquired, lockErr := tryLock(conn, dialect, lockSQL, key)
+		if lockErr != nil {
 			discardConn(conn)
-			return err
+			return lockErr
 		}
 		if !acquired {
 			return nil
