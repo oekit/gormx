@@ -31,21 +31,16 @@ func TryRunWithAdvisoryLock(ctx context.Context, db *gorm.DB, key int64, cleanup
 	}
 	db = db.WithContext(ctx)
 	dialect := db.Name()
-	var lockSQL, unlockSQL string
-	switch dialect {
-	case "mysql":
-		lockSQL, unlockSQL = "SELECT GET_LOCK(?, 0)", "SELECT RELEASE_LOCK(?)"
-	case "postgres":
-		lockSQL, unlockSQL = "SELECT pg_try_advisory_lock(?)", "SELECT pg_advisory_unlock(?)"
-	default:
-		return false, fmt.Errorf("%w: %q（支持 postgres / mysql）", ErrAdvisoryLockUnsupported, dialect)
+	lockSQL, unlockSQL, err := tryAdvisoryLockSQLs(dialect)
+	if err != nil {
+		return false, err
 	}
 	var ran bool
 	run := func(conn *gorm.DB) error {
-		acquired, err := tryLock(conn, dialect, lockSQL, key)
-		if err != nil {
+		acquired, lockErr := tryLock(conn, dialect, lockSQL, key)
+		if lockErr != nil {
 			discardConn(conn)
-			return err
+			return lockErr
 		}
 		if !acquired {
 			return nil
@@ -54,7 +49,6 @@ func TryRunWithAdvisoryLock(ctx context.Context, db *gorm.DB, key int64, cleanup
 		ran = true
 		return fn(conn.WithContext(ctx))
 	}
-	var err error
 	switch db.Statement.ConnPool.(type) {
 	case *sql.Conn, gorm.TxCommitter:
 		err = run(db)
@@ -62,6 +56,19 @@ func TryRunWithAdvisoryLock(ctx context.Context, db *gorm.DB, key int64, cleanup
 		err = db.Connection(run)
 	}
 	return ran, err
+}
+
+// tryAdvisoryLockSQLs 按方言返回非阻塞咨询锁的 (拿锁, 解锁) SQL。
+func tryAdvisoryLockSQLs(dialect string) (lockSQL, unlockSQL string, err error) {
+	switch dialect {
+	case "mysql":
+		// GET_LOCK 的参数是字符串语义；MariaDB 11.4 起拒绝 bigint bind 参数。
+		return "SELECT GET_LOCK(CAST(? AS CHAR), 0)", "SELECT RELEASE_LOCK(CAST(? AS CHAR))", nil
+	case "postgres":
+		return "SELECT pg_try_advisory_lock(?)", "SELECT pg_advisory_unlock(?)", nil
+	default:
+		return "", "", fmt.Errorf("%w: %q（支持 postgres / mysql）", ErrAdvisoryLockUnsupported, dialect)
+	}
 }
 
 func tryLock(conn *gorm.DB, dialect, sqlText string, key int64) (bool, error) {

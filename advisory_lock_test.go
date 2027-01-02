@@ -23,7 +23,7 @@ func TestAdvisoryLockSQLs_DialectDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lock != "SELECT GET_LOCK(?, -1)" || unlock != "SELECT RELEASE_LOCK(?)" {
+	if lock != "SELECT GET_LOCK(CAST(? AS CHAR), -1)" || unlock != "SELECT RELEASE_LOCK(CAST(? AS CHAR))" {
 		t.Fatalf("mysql sqls: %q / %q", lock, unlock)
 	}
 
