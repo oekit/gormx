@@ -101,6 +101,11 @@ func releaseTryLock(conn *gorm.DB, dialect, sqlText string, key int64, cleanupTi
 
 func discardConn(db *gorm.DB) {
 	if conn, ok := db.Statement.ConnPool.(*sql.Conn); ok {
-		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		// ErrBadConn 是丢弃连接的机制本身（database/sql 见哨兵即弃用该连接），
+		// 但返回值仍需显式处置（仓规：所有 error 禁止 `_` 忽略）——非哨兵的
+		// 意外错误留痕，语义对齐 auditseal RELEASE_LOCK 失败 logx.Warn 先例。
+		if err := conn.Raw(func(any) error { return driver.ErrBadConn }); err != nil && !errors.Is(err, driver.ErrBadConn) {
+			logx.Warnf("gormx: discard connection: %v", err)
+		}
 	}
 }
