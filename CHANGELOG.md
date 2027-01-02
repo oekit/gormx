@@ -1,5 +1,10 @@
 
 
+## [v0.24.2] — 2027-01-02
+
+- advisory-lock：新增非阻塞 TryRunWithAdvisoryLock（try-lock 语义：锁占用即时返回 false，不阻塞等待）
+- fix(auditseal)：Verify rows 含 nil 元素改为 fail-fast 错误，不再 panic（#492）
+- build: 矩阵依赖地板对齐（pkg v0.95.0 → v0.95.1）
 ## [v0.24.1] — 2027-01-01
 
 - fix(auditseal)：Verify 分页改 offset + 已密封行 chain_seq 严格递增校验——重复 chain_seq 时 keyset 游标（WHERE chain_seq > last）跨页跳过同序号剩余行，篡改尾行可假绿（3 行表 seq 1,2,2 实测返回 OK:true）（#488）
