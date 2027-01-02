@@ -1,5 +1,11 @@
 
 
+## [v0.24.3] — 2027-01-02
+
+- fix(advisory-lock)：MySQL/MariaDB 方言 GET_LOCK/RELEASE_LOCK 参数改为 CAST(? AS CHAR)，修复 MariaDB 11.4 报 Error 4079 Illegal parameter data type bigint；阻塞式 RunWithAdvisoryLock 与非阻塞 TryRunWithAdvisoryLock 两处都改（#501）
+
+关联问题单：gormx#501。
+
 ## [v0.24.2] — 2027-01-02
 
 - advisory-lock：新增非阻塞 TryRunWithAdvisoryLock（try-lock 语义：锁占用即时返回 false，不阻塞等待）

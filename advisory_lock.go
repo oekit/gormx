@@ -107,9 +107,10 @@ func advisoryLockSQLs(dialect string) (lockSQL, unlockSQL string, err error) {
 		// 会话级咨询锁 int64 单键形态；gorm 的参数绑定按方言改写占位符
 		return "SELECT pg_advisory_lock(?)", "SELECT pg_advisory_unlock(?)", nil
 	case "mysql":
-		// GET_LOCK(str, timeout)：-1 = 无限阻塞（MySQL ≥5.7.5）；int64 键
-		// 由 MySQL 隐式转十进制串——与 PG 共用 int64 键型，调用方无第二套 API
-		return "SELECT GET_LOCK(?, -1)", "SELECT RELEASE_LOCK(?)", nil
+		// GET_LOCK(str, timeout)：-1 = 无限阻塞（MySQL ≥5.7.5）。MariaDB 11.4
+		// 起不再接受 bigint bind 参数（Error 4079 Illegal parameter data type），
+		// 显式 CAST 成字符串——与 PG 共用 int64 键型，调用方无第二套 API。
+		return "SELECT GET_LOCK(CAST(? AS CHAR), -1)", "SELECT RELEASE_LOCK(CAST(? AS CHAR))", nil
 	default:
 		return "", "", fmt.Errorf("%w: %q（支持 postgres / mysql）", ErrAdvisoryLockUnsupported, dialect)
 	}
